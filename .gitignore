@@ -1,0 +1,16 @@
+__pycache__/
+*.sqlite*
+*.db*
+*.jsonl
+.relay/
+.codex-relay/
+build/
+dist/
+*.egg-info/
+.venv/
+
+# Local metadata and private settings
+.DS_Store
+.codex/
+.env
+.env.*
