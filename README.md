@@ -1,0 +1,130 @@
+# Codex Relay
+
+为同一 Codex 工程里的长对话接力和临时分题生成精简交接。支持工程内采集、全文检索、生成记忆提案与手动复核。需要 Python 3.9+ 和 SQLite FTS5。仅 `review` 调用模型。不会自动打开聊天或发送消息。
+
+## 安装与启用
+
+在源码目录通过 `uv tool install .` 或 `pipx install .` 安装 CLI。也可以用 `python3 -m pip install .` 安装到已激活的独立虚拟环境。目录中保留了 `python3 relay.py` 入口。全局安装 CLI 不会注册全局 Hook。
+
+在目标 Codex 工程根目录运行以下命令。
+
+```sh
+relay init
+relay status --check
+```
+
+1. `init` 创建 `.codex-relay/config.json` 并合并工程内的 `.codex/hooks.json`。其他工具的 Hook 会保留。Relay 使用绝对路径，换电脑或移动目录后请重新初始化。共享工程时注意 Hook 文件里含本机路径。
+2. 用 Codex CLI 在同一工程输入 `/hooks`，检查四个指向 `relay --project ... _capture` 的事件并信任。新定义或发生更改的定义可能需要再次审核。详见 [Codex Hook 信任说明](https://learn.chatgpt.com/docs/hooks)。
+3. 重新打开工程会话。`relay status` 显示配置与最近一次采集，不代表已获信任。`relay status --check` 临时启动本机 Codex App Server 调用 `hooks/list`，核对检测数量、信任状态和警告，不申请信任、不调用模型。确认真实消息入库还要查看 last_capture 以及实际检索结果。
+4. `relay disable` 移除本工程中未被手改的 Relay 事件，并保留任务数据。`relay enable` 恢复配置。卸载 CLI 前先对各启用工程执行 disable，再通过原安装工具卸载。
+
+启用后，UserPromptSubmit、Stop、PreCompact、SessionEnd 在本地按当前 session_id 导入已落盘的完整消息行。兼容本机 Codex CLI 0.147.0，使用 3 秒超时的同步 Hook，不在回调中提取记忆。若回调发生时消息还没写完、文件很大超时或历史暂不可用，下次导入会从上次成功位置继续。没有 transcript_path 时不会把 prompt 原文额外写入日志。关闭自动采集不会禁用手工命令。
+
+在 Codex 对话内可运行 `relay sync`，依据 CODEX_THREAD_ID 定位当前工程会话，显式补采并输出新增消息数。普通终端可使用 `relay ingest /path/to/rollout.jsonl`。需要接力到既有任务时显式使用 `--task`，自动采集仍按各自对话分库，尚未实现自动绑定。评审和交接前先完成补采。
+
+## 四层记忆怎么放
+
+工程决定适用的工作规则，任务决定有哪些对话可以共享。两个任务即使在同一工程中，也各用一份数据库。
+
+| 层 | 作用 | 当前实现 | 新对话如何使用 |
+| --- | --- | --- | --- |
+| L1 工程规则 | 开发规范、命令、固定约束 | 工程中已有的 AGENTS.md | 沿用工程规则，Relay 不修改或重复抄录 |
+| L2 交接摘要 | 当前目标、约束、已确认方案、进度、疑问、下一步 | 从当前条目生成 HANDOFF.md | 接力时只带这份，默认上限 2000 字符 |
+| L3 当前知识 | 各事项的当前值、理由、证据定位 | 任务库 memory 表，list 和 show | 按 key 查。detail 默认不进摘要，原要求被明确替代后只留新值 |
+| L4 原始记录 | 回看当时说了什么 | 原始 JSONL 在 Codex 中，任务库保留已导入的消息文本和检索索引 | 需要核实时用 search 或 show。索引只负责定位 |
+
+L2 是 L3 的一次快照。更新 L3 后应重新生成。L3 按 key 覆盖时不维护历史版本，L4 仍可检索旧讨论。已经导出的摘要和提案不会随之自动删除。不要把旧摘要当作最新状态。
+
+## 工程内存储
+
+init 默认将工作目录作为工程根，其他命令优先使用最近一个已初始化的上级工程（含当前目录），找不到时使用工作目录。指定其他工程时使用 `--project /path/to/workspace`。程序不会根据 Git 仓库、同名目录或最近活跃的聊天猜测工程。
+
+```text
+<工程>/
+├── AGENTS.md
+├── .codex/hooks.json
+└── .codex-relay/
+    ├── config.json
+    ├── .gitignore
+    └── tasks/
+        ├── <首个对话 ID>/
+        │   ├── messages.sqlite
+        │   ├── proposal.json
+        │   └── HANDOFF.md
+        └── <另一个对话 ID>/
+            └── messages.sqlite
+```
+
+- 导入时默认以原始会话的 session_meta.id 作为任务名。再次导入同一会话会增量更新，其他会话各自建库。
+- 查询、审阅、交接默认使用环境变量 CODEX_THREAD_ID。普通终端中没有该变量时，明确传入 `--task`。不会回退到用户主目录或其他会话。
+- 接力时在新窗口的每次操作中指定原任务 ID。分题默认沿用新窗口自己的 ID。任务名也可以是自定义的小写英文、数字、连字符和下划线组合。显式使用同一个名字会共享任务库。
+- 初始化时在私有目录中生成忽略全部内容的 .gitignore。它不能阻止强制提交、已跟踪文件更新、目录同步或本机读取。删除工程前请单独备份私有目录，尤其注意清理忽略文件的 Git 命令。
+- 兼容旧版 `relay.py DATABASE command`。旧库不会自动移动或合并。原始会话文件仍由 Codex 管理。
+
+## 一次接力
+
+在工程根目录执行。示例使用 POSIX shell。替换会话路径和导入时打印的任务 ID。
+
+```sh
+relay ingest /path/to/rollout.jsonl
+id=replace-with-session-id
+task=".codex-relay/tasks/$id"
+relay --task "$id" search '记忆 生成' --role user
+relay --task "$id" pending
+# 下一步会把本批消息、部分前文和当前知识发给 Codex 模型，可能消耗额度
+relay --task "$id" review
+cat "$task/proposal.json"
+# 核对提案，必要时手工修订 operations，保留 batch 和 through
+relay --task "$id" apply
+relay --task "$id" list
+relay --task "$id" handoff -o
+
+# 后续批次或接力的新聊天显式沿用原任务
+relay --task "$id" ingest /path/to/next-rollout.jsonl
+relay --task "$id" review "$task/02.json"
+# 核实第二批提案后再应用
+relay --task "$id" apply "$task/02.json"
+relay --task "$id" handoff -o "$task/HANDOFF-02.md"
+```
+
+review 会列出提案未引用的用户消息或批注编号，方便对照 pending 查漏。未引用不一定代表遗漏。原文校验失败时仍保留提案供核对，修正后再 apply。
+
+每个提案最多 100 条消息，按约 32000 个原文字符分批，单条超长消息独占一批，极端情况下仍可能超出模型窗口。重复 review 和 apply，逐批使用新文件名，直到 review 输出 Up to date。提案和交接文件均拒绝覆盖。旧提案、跨库提案和缺少逐字证据的提案会被拒绝。审阅期间新增记录留给下一批。尚有未审阅消息或超过预算时交接命令会报错。进度仅针对已导入消息，不代表已读到原会话的实时末尾。
+
+在原工程打开空白聊天，指明本次 HANDOFF.md 的路径，要求先读交接、核对工作区，再按需查出处。新聊天后续可导入同一任务库。避免继续导入已交接的旧聊天。在另一台设备阅读交接摘要无需复制数据库，但无法凭摘要回查原话。
+
+## 按需查证和分题
+
+从 list 或摘要中选取实际的 key。show 返回该项引文、来源会话和行号，以及对应原文或批注。分题时只导出相关条目，必要约束也要选入。下例 key 仅用于演示。
+
+```sh
+relay --task "$id" show storage.choice
+relay --task "$id" handoff --only project.goal storage.choice -o "$task/topic.md"
+```
+
+分题输出只筛选交接文本。请给分题另用独立数据库，切勿直接复用主库。尚未实现自动复制可见历史、权限隔离或合并结论。同目录文件修改仍然共享。
+
+## 验证与边界
+
+```sh
+python3 -B -m unittest -v
+python3 -B bench.py
+```
+
+请在源码目录执行测试。测试与基准使用合成数据，不访问模型。自动检查覆盖引用归属、原文匹配、按键覆盖、批次重放和中断恢复等。它无法判断模型是否正确理解否定、假设、同意范围，或是否漏掉关键信息。应用前应复核提案。使用空 operations 也会将整批标记为已审阅。
+
+数据库、提案、交接和命令输出可能含敏感明文。仅导入和处理允许用于该任务、允许发送至对应模型的数据。review 使用临时工作目录和只读沙箱，忽略用户 config.toml，沿用 CLI 登录状态，并禁用若干工具和 Hook。它不会实现自动脱敏或保障完全离线。脚本不会修改全局配置。
+
+再次导入同一文件时校验旧前缀，只写新增完整行。旧前缀校验仍需读取旧字节。源文件重写时保留旧库，另建新库重新导入。
+
+## 已实现的范围
+
+- 读取以 session_meta 开头的 Codex JSONL 中 response_item.message 的用户和助手文本。按前缀跳过部分环境消息，识别可能有误。未覆盖工具、图片、附件和其他事件格式。角色标签不能单独证明用户授权。
+- 统一 Unicode 和大小写，按相邻双字符建立倒排索引，FTS5 选出候选，再检查连续子串。空格分开的词必须全部出现。单字独立查询会扫描消息。返回规范化片段、会话 ID 和原始行号。没有语义检索。
+- [官方 Hook 文档](https://learn.chatgpt.com/docs/hooks) 明确提示 transcript_path 可为空、文件格式可能变化。此解析器是实验性适配器。正式版应优先使用 [App Server](https://learn.chatgpt.com/docs/app-server) 支持的历史读取接口，按客户端版本探测能力。
+
+## 后续计划
+
+- 自动补采、遗漏检测、分题来源范围和接力时点管理。
+- 可选 Embedding API 和本地检索融合，按任务限制检索范围。
+- 增加跨设备私有数据迁移和多平台测试。

@@ -1,0 +1,251 @@
+"""Experimental local index. Use one database per task."""
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from . import __version__, storage, handoff, project
+import sqlite3
+import unicodedata
+from pathlib import Path
+
+
+def normalize(s):
+    return unicodedata.normalize("NFKC", s).casefold()
+
+
+def grams(s):
+    s = normalize(s)
+    # Encode pairs as ASCII tokens so punctuation and code identifiers survive.
+    return [f"g{ord(a):x}z{ord(b):x}" for a, b in zip(s, s[1:])]
+
+
+def connect(path):
+    db = sqlite3.connect(path, timeout=10)
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS sources(
+            session TEXT PRIMARY KEY, pos INTEGER, line INTEGER, digest TEXT);
+        CREATE TABLE IF NOT EXISTS messages(
+            session TEXT, line INTEGER, role TEXT, body TEXT, UNIQUE(session,line));
+        CREATE VIRTUAL TABLE IF NOT EXISTS terms USING fts5(pairs, content='', detail=none);
+    """)
+    handoff.setup(db)
+    return db
+
+
+def ingest(db, path, expected_session=None):
+    with open(path, "rb") as src, db:
+        db.execute("BEGIN IMMEDIATE")
+        first = json.loads(src.readline())
+        if first["type"] != "session_meta":
+            raise ValueError("Expected Codex session_meta")
+        session = first["payload"]["id"]
+        if expected_session is not None and expected_session != session:
+            raise ValueError("Unexpected transcript session")
+        state = db.execute("SELECT pos,line,digest FROM sources WHERE session=?", (session,)).fetchone()
+        src.seek(0)
+        pos, line = 0, 0
+        digest = hashlib.sha256()
+        if state:
+            pos, line, expected = state
+            remaining = pos
+            while remaining:
+                block = src.read(min(remaining, 65536))
+                if not block:
+                    raise ValueError("Transcript truncated. Rebuild into a fresh database.")
+                remaining -= len(block)
+                digest.update(block)
+            if digest.hexdigest() != expected:
+                raise ValueError("Transcript changed. Rebuild into a fresh database.")
+        added = 0
+        for raw in src:
+            if not raw.endswith(b"\n"):
+                break  # Writer may still be appending this record.
+            digest.update(raw)
+            line += 1
+            pos += len(raw)
+            event = json.loads(raw)
+            if event["type"] != "response_item":
+                continue
+            p = event["payload"]
+            role = p.get("role")
+            if p.get("type") != "message" or role not in ("user", "assistant"):
+                continue
+            body = "\n".join(c["text"] for c in p["content"]
+                             if c["type"] in ("input_text", "output_text"))
+            if not body or (role == "user" and body.lstrip().startswith(
+                    ("<environment_context>", "# AGENTS.md instructions for "))):
+                continue
+            row = db.execute("INSERT INTO messages VALUES(?,?,?,?)",
+                             (session, line, role, body)).lastrowid
+            db.execute("INSERT INTO terms(rowid,pairs) VALUES(?,?)",
+                       (row, " ".join(set(grams(body)))))
+            added += 1
+        db.execute("INSERT OR REPLACE INTO sources VALUES(?,?,?,?)",
+                   (session, pos, line, digest.hexdigest()))
+        return added
+
+
+def search(db, query, role=None, limit=10):
+    words = normalize(query).split()
+    if not words:
+        raise ValueError("Empty query")
+    tokens = sorted({g for w in words for g in grams(w)})
+    sql = "SELECT session,line,role,body FROM messages m"
+    args = []
+    filters = []
+    if tokens:
+        sql += " JOIN terms t ON t.rowid=m.rowid"
+        filters.append("terms MATCH ?")
+        args.append(" AND ".join(tokens))
+    if role:
+        filters.append("role=?")
+        args.append(role)
+    if filters:
+        sql += " WHERE " + " AND ".join(filters)
+    sql += " ORDER BY " + ("rank, " if tokens else "") + "m.rowid DESC"
+    for session, line, source, body in db.execute(sql, args):
+        normalized = normalize(body)
+        if all(w in normalized for w in words):
+            start = max(0, normalized.index(words[0]) - 65)
+            yield dict(session=session, line=line, role=source, excerpt=normalized[start:start+190])
+            limit -= 1
+            if limit <= 0:
+                return
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("--project", type=Path, help="Codex workspace (default: working directory)")
+    parser.add_argument("--task", help="Explicitly select an existing task or name a new one")
+    parser.add_argument("--database", type=Path, help="Legacy custom database path")
+    sub = parser.add_subparsers(dest="command", required=True)
+    management = {"init": "Enable project-local capture", "enable": "Restore local hooks",
+                  "disable": "Stop local capture without removing history",
+                  "status": "Show hook configuration and last local capture"}
+    for name, help_text in management.items():
+        command_parser = sub.add_parser(name, help=help_text)
+        if name == "status":
+            command_parser.add_argument("--check", action="store_true",
+                                        help="Inspect live hook discovery and trust using Codex CLI")
+    sub.add_parser("_capture", help="Internal Codex hook entry point")
+    sub.add_parser("sync", help="Index the current local chat without waiting for a hook")
+    sub.add_parser("ingest").add_argument("file", type=Path)
+    find = sub.add_parser("search")
+    find.add_argument("query")
+    find.add_argument("--role", choices=("user", "assistant"))
+    sub.add_parser("review", help="Send next batch to Codex CLI").add_argument("output", type=Path, nargs="?")
+    sub.add_parser("apply").add_argument("plan", type=Path, nargs="?")
+    sub.add_parser("list")
+    sub.add_parser("pending", help="Inspect next review input locally")
+    sub.add_parser("show").add_argument("key")
+    summary = sub.add_parser("handoff")
+    summary.add_argument("--only", nargs="+")
+    summary.add_argument("--budget", type=int, default=2000)
+    summary.add_argument("-o", type=Path, nargs="?", const=Path("."),
+                         help="Write to a file. Omit filename for task-local HANDOFF.md or topic.md")
+    argv = sys.argv[1:]
+    # Keep the original 'relay.py DATABASE command ...' interface.
+    if len(argv) > 1 and not argv[0].startswith("-") and argv[0] not in sub.choices and argv[1] in sub.choices:
+        argv.insert(0, "--database")
+    args = parser.parse_args(argv)
+    os.umask(0o077)
+    if args.command == "_capture":
+        # Never inject transcript text, request another turn, or interrupt a user prompt.
+        try:
+            if args.project:
+                project.capture(args.project.resolve(strict=True), json.load(sys.stdin), connect, ingest)
+        except Exception as error:
+            print(f"Relay capture skipped ({type(error).__name__})", file=sys.stderr)
+        print("{}")
+        return
+    try:
+        root = (args.project or (Path.cwd() if args.command == "init"
+                                 else project.locate(Path.cwd()))).resolve(strict=True)
+        if args.command in management:
+            if args.database or args.task:
+                parser.error("Project actions accept --project, not --task or --database")
+            report = project.configure(root, args.command)
+            if args.command == "status" and args.check:
+                report["codex"] = project.check_hooks(root)
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+            return
+        if args.command == "sync":
+            if args.database:
+                parser.error("Use ingest for a custom database")
+            thread = storage.choose_task()
+            args.file = project.session_file(thread)
+            with args.file.open("rb") as stream:
+                meta = json.loads(stream.readline())["payload"]
+            if meta["id"] != thread or not Path(meta["cwd"]).resolve().is_relative_to(root):
+                parser.error("Current transcript is from a different project")
+            args.command = "ingest"
+    except (KeyError, ValueError, TypeError, OSError, AttributeError) as error:
+        parser.error(str(error))
+    if args.database is not None:
+        if args.task is not None or args.project is not None:
+            parser.error("Do not combine --database with --task or --project")
+    else:
+        try:
+            task = storage.choose_task(args.task, getattr(args, "file", None))
+            args.database = storage.database_path(root, task,
+                                                  create=args.command == "ingest")
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            parser.error(str(error))
+        if args.command == "ingest":
+            print(f"Task: {task} ({args.database.parent})", file=sys.stderr)
+    folder = args.database.parent
+    if args.command == "review" and args.output is None:
+        args.output = folder / "proposal.json"
+    if args.command == "apply" and args.plan is None:
+        args.plan = folder / "proposal.json"
+    if args.command == "handoff" and args.o == Path("."):
+        args.o = folder / ("topic.md" if args.only else "HANDOFF.md")
+    if args.command != "ingest" and not args.database.is_file():
+        parser.error(f"Task database not found: {args.database}")
+    db = connect(args.database)
+    try:
+        if args.command == "ingest":
+            print(ingest(db, args.file))
+        elif args.command == "search":
+            for hit in search(db, args.query, args.role):
+                print(json.dumps(hit, ensure_ascii=False))
+        elif args.command == "pending":
+            work = handoff.batch(db)
+            print(json.dumps(work[1] if work else None, ensure_ascii=False, indent=2))
+        elif args.command == "review":
+            if args.output.exists():
+                parser.error("Proposal already exists. Choose a new path.")
+            plan = handoff.propose(db)
+            if plan is None:
+                print("Up to date")
+            else:
+                handoff.write_new(args.output, json.dumps(plan, ensure_ascii=False, indent=2))
+                print(f"Review {args.output} before applying.")
+                missing = handoff.check(db, plan)
+                if missing:
+                    print("Uncited user inputs (check with pending): " + ", ".join(missing))
+        elif args.command == "apply":
+            handoff.apply(db, json.loads(args.plan.read_text(encoding="utf8")))
+        elif args.command == "list":
+            print(json.dumps(handoff.current(db), ensure_ascii=False, indent=2))
+        elif args.command == "show":
+            print(json.dumps(handoff.evidence(db, args.key), ensure_ascii=False, indent=2))
+        elif args.command == "handoff":
+            text = handoff.render(db, args.only, args.budget)
+            if args.o:
+                handoff.write_new(args.o, text)
+                print(args.o)
+            else:
+                print(text)
+    except (ValueError, KeyError, TypeError, OSError, RuntimeError, subprocess.TimeoutExpired,
+            sqlite3.Error) as error:
+        parser.error(str(error))
+    finally:
+        db.close()
+
+
+if __name__ == "__main__":
+    main()
