@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 from codex_relay import project
@@ -95,6 +96,35 @@ class Lifecycle(unittest.TestCase):
         self.hooks.write_text("not valid JSON")
         self.cli("init", success=False)
         self.assertEqual(self.hooks.read_text(), "not valid JSON")
+
+    @unittest.skipIf(os.name == "nt", "POSIX executable fixture")
+    def test_background_hook_subprocess(self):
+        self.enable()
+        # Simulate the Codex CLI offline, including the output-file protocol.
+        fake = self.root/"codex"
+        fake.write_text("#!/usr/bin/env python3\n"
+                        "import sys, pathlib, os\n"
+                        "assert os.environ.get('RELAY_WORKER') == '1'\n"
+                        "assert '--ephemeral' in sys.argv and 'hooks' in sys.argv\n"
+                        "out = pathlib.Path(sys.argv[sys.argv.index('-o')+1])\n"
+                        "out.write_text('{\"operations\":[]}')\n")
+        fake.chmod(0o700)
+        self.env["PATH"] = os.pathsep.join([str(self.root),self.env["PATH"]])
+        self.cli("auto", "on", "--min-chars", "1")
+        self.run_event(hook_event_name="UserPromptSubmit")
+        self.assertEqual(json.loads(self.cli("draft"))["state"], "idle")
+        self.run_event()
+        deadline = time.monotonic()+10
+        while True:
+            result = json.loads(self.cli("draft", "show"))
+            if result["state"] != "running" or time.monotonic() > deadline:
+                break
+            time.sleep(.05)
+        self.assertEqual(result["state"], "ready", result)
+        self.assertTrue(result["automatic"])
+        self.assertEqual(result["uncited_preview"], {"1": "用户需求"})
+        self.assertEqual(result["reviewed"], 0)
+        self.cli("auto", "off")
 
     def test_sync_without_hooks(self):
         self.assertEqual(self.cli("sync").strip(), "1")

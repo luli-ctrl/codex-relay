@@ -67,6 +67,13 @@ def setup(db):
 
 def split_message(row, role, body):
     """Keep quoted selections outside the speaker's own evidence text."""
+    tag = "send_user_message_question_reply"
+    if role == "user" and body.strip().startswith(f"<{tag}>") and body.strip().endswith(f"</{tag}>"):
+        replies = json.loads(body.partition(">")[2].rpartition("<")[0])
+        for n, reply in enumerate(replies, 1):
+            yield dict(id=f"{row}.a{n}", role=role, selection=reply.get("question", ""),
+                       text=reply["answer"])
+        return
     if role == "user" and body.lstrip().startswith("# Response annotations:"):
         _, start, tail = body.partition("<response-annotations>")
         payload, end, rest = tail.rpartition("</response-annotations>")
@@ -190,22 +197,27 @@ def check(db, plan):
 def apply(db, plan):
     with db:
         db.execute("BEGIN IMMEDIATE")
-        check(db, plan)
-        for op in plan["operations"]:
-            if op["action"] == "DELETE":
-                db.execute("DELETE FROM memory WHERE key=:key", op)
-            else:
-                db.execute("INSERT OR REPLACE INTO memory VALUES(:key,:kind,:value,:source,:quote)", op)
-        db.execute("UPDATE review_state SET cursor=?", (plan["through"],))
+        apply_locked(db, plan)
 
 
-def render(db, only=None, budget=2000):
+def apply_locked(db, plan):
+    """Apply and advance the cursor inside the caller's immediate transaction."""
+    check(db, plan)
+    for op in plan["operations"]:
+        if op["action"] == "DELETE":
+            db.execute("DELETE FROM memory WHERE key=:key", op)
+        else:
+            db.execute("INSERT OR REPLACE INTO memory VALUES(:key,:kind,:value,:source,:quote)", op)
+    db.execute("UPDATE review_state SET cursor=?", (plan["through"],))
+
+
+def render(db, only=None, budget=2000, *, allow_pending=False):
     with db:
         db.execute("BEGIN")
         cursor = db.execute("SELECT cursor FROM review_state").fetchone()[0]
         pending = db.execute("SELECT count(*) FROM messages WHERE rowid>?", (cursor,)).fetchone()[0]
         items = current(db)
-    if pending or not cursor:
+    if (pending and not allow_pending) or not cursor:
         raise ValueError(f"Not ready: {pending} pending messages, reviewed through {cursor}")
     if only and set(only) - {m["key"] for m in items}:
         raise ValueError("Unknown key in topic selection")

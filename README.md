@@ -1,6 +1,6 @@
 # Codex Relay
 
-为同一 Codex 工程里的长对话接力和临时分题生成精简交接。支持工程内采集、全文检索、生成记忆提案与手动复核。需要 Python 3.9+ 和 SQLite FTS5。仅 `review` 调用模型。不会自动打开聊天或发送消息。
+为同一 Codex 工程里的长对话接力和临时分题生成精简交接。支持工程内采集、全文检索、生成记忆提案与手动复核。需要 Python 3.9+ 和 SQLite FTS5。提取记忆会调用已登录的 Codex 模型。默认关闭自动提取，所有提案在复核应用前均不改写当前记忆。
 
 ## 安装与启用
 
@@ -10,17 +10,66 @@
 
 ```sh
 relay init
+relay install-skill
 relay status --check
 ```
 
 1. `init` 创建 `.codex-relay/config.json` 并合并工程内的 `.codex/hooks.json`。其他工具的 Hook 会保留。Relay 使用绝对路径，换电脑或移动目录后请重新初始化。共享工程时注意 Hook 文件里含本机路径。
-2. 用 Codex CLI 在同一工程输入 `/hooks`，检查四个指向 `relay --project ... _capture` 的事件并信任。新定义或发生更改的定义可能需要再次审核。详见 [Codex Hook 信任说明](https://learn.chatgpt.com/docs/hooks)。
+2. 在支持该入口的桌面端查看 Settings → Hooks，或用 Codex CLI 在同一工程输入 `/hooks`，检查四个指向 `relay --project ... _capture` 的事件并信任。新定义或发生更改的定义可能需要再次审核。详见 [Codex Hook 信任说明](https://learn.chatgpt.com/docs/hooks)。
 3. 重新打开工程会话。`relay status` 显示配置与最近一次采集，不代表已获信任。`relay status --check` 临时启动本机 Codex App Server 调用 `hooks/list`，核对检测数量、信任状态和警告，不申请信任、不调用模型。确认真实消息入库还要查看 last_capture 以及实际检索结果。
 4. `relay disable` 移除本工程中未被手改的 Relay 事件，并保留任务数据。`relay enable` 恢复配置。卸载 CLI 前先对各启用工程执行 disable，再通过原安装工具卸载。
 
 启用后，UserPromptSubmit、Stop、PreCompact、SessionEnd 在本地按当前 session_id 导入已落盘的完整消息行。兼容本机 Codex CLI 0.147.0，使用 3 秒超时的同步 Hook，不在回调中提取记忆。若回调发生时消息还没写完、文件很大超时或历史暂不可用，下次导入会从上次成功位置继续。没有 transcript_path 时不会把 prompt 原文额外写入日志。关闭自动采集不会禁用手工命令。
 
-在 Codex 对话内可运行 `relay sync`，依据 CODEX_THREAD_ID 定位当前工程会话，显式补采并输出新增消息数。普通终端可使用 `relay ingest /path/to/rollout.jsonl`。需要接力到既有任务时显式使用 `--task`，自动采集仍按各自对话分库，尚未实现自动绑定。评审和交接前先完成补采。
+在 Codex 对话内可运行 `relay sync`，依据 CODEX_THREAD_ID 定位当前工程会话，显式补采并输出新增消息数。普通终端可使用 `relay ingest /path/to/rollout.jsonl`。未绑定的聊天各自建库。执行 `relay resume` 后，当前聊天的采集和查询默认跟随原任务。评审和交接前先完成补采。
+
+## 桌面端使用
+
+`relay install-skill` 把随包提供的 Skill 复制到当前工程的 `.agents/skills/codex-relay/`。已存在的同名文件如有改动则停止安装，升级时先备份。安装后重新打开工程或新建聊天。例如：
+
+- 「用 $codex-relay 查一下我们当初为什么选这个方案，给我原话。」
+- 「用 $codex-relay 检查待审阅消息，准备接力到新对话。」
+- 「用 $codex-relay 单独开个对话讨论索引，只继承相关约束。」
+
+Skill 让 Codex 调用本地命令，无法代替 Hook 信任。只有用户明确请求且桌面端提供创建聊天工具时，Skill 才会尝试打开新聊天。也可以手动开空白聊天，给出快照绝对路径并要求接手。请勿在需要保留独立历史的旧聊天中接手。
+
+## 后台提案
+
+```sh
+relay auto status
+relay auto on --min-chars 20000
+relay auto off
+```
+
+开启后，本工程的 Stop 回调会检查当前任务已入库、尚未审阅的消息字符数。达到阈值后启动一次独立进程，每次只生成一个批次。它会发送该批文本、部分前文和当前记忆给 Codex，消耗额度。只在允许提交这些内容的工程开启。关闭后不再触发新任务，已开始的模型请求可能继续。没有常驻服务。Hook 未信任时可从桌面对话或 CLI 显式启动：
+
+```sh
+relay sync
+relay draft start
+relay draft status
+relay draft show
+# 核对引文、用户要求、未引用原话和验证范围后，替换 TICKET
+relay draft apply TICKET
+# 或放弃该提案，待审阅进度不变
+# relay draft discard TICKET
+```
+
+- `running` 期间新增消息留在后续批次。五分钟未返回标为 `expired`，可重新启动。过期任务的结果不能覆盖新任务。
+- `ready` 表示通过格式、来源和引文校验，语义仍需复核。未引用预览每条最多 160 字，完整上下文用 `relay pending`。可将 show 输出中的 proposal 对象单独保存为私有文件，人工修订后用 `relay apply FILE`。
+- `invalid` 不允许直接应用。`failed` 只记录错误类型，需手动重试。应用或丢弃后下一批可手动启动。不要为了推进进度而跳过未读消息。
+
+## 交接和分题
+
+```sh
+# 在原聊天中完成补采和审阅后
+relay snapshot
+# 只输出指定事项，替换为实际的 key
+relay snapshot --only project.goal storage.choice
+# 在新聊天中运行，只接受完整交接文件的绝对路径
+relay resume /absolute/path/to/handoff-xxxxxxxxxxxxxxxxxxxx.md
+```
+
+快照按内容命名，已有文件不会被覆盖。只要还有未审阅记录，新快照就会被阻止。恢复时会核对文件、任务目录和当前有效记忆。快照后若另有新增未审阅记录，返回 pending_after_snapshot 计数。旧聊天停止默认写入，仍可用显式 `--task` 读取。分题只在新聊天读取 topic 文件，不能用于绑定，也不会自动回写主线。多个聊天共享同一目录的代码改动。
 
 ## 四层记忆怎么放
 
@@ -42,9 +91,11 @@ init 默认将工作目录作为工程根，其他命令优先使用最近一个
 ```text
 <工程>/
 ├── AGENTS.md
+├── .agents/skills/codex-relay/
 ├── .codex/hooks.json
 └── .codex-relay/
     ├── config.json
+    ├── bindings.sqlite
     ├── .gitignore
     └── tasks/
         ├── <首个对话 ID>/
@@ -57,11 +108,11 @@ init 默认将工作目录作为工程根，其他命令优先使用最近一个
 
 - 导入时默认以原始会话的 session_meta.id 作为任务名。再次导入同一会话会增量更新，其他会话各自建库。
 - 查询、审阅、交接默认使用环境变量 CODEX_THREAD_ID。普通终端中没有该变量时，明确传入 `--task`。不会回退到用户主目录或其他会话。
-- 接力时在新窗口的每次操作中指定原任务 ID。分题默认沿用新窗口自己的 ID。任务名也可以是自定义的小写英文、数字、连字符和下划线组合。显式使用同一个名字会共享任务库。
+- 执行 resume 后，任务关联保存在工程的 bindings.sqlite 中。分题默认沿用新窗口自己的 ID。任务名也可以是自定义的小写英文、数字、连字符和下划线组合。显式使用同一个名字会共享任务库。
 - 初始化时在私有目录中生成忽略全部内容的 .gitignore。它不能阻止强制提交、已跟踪文件更新、目录同步或本机读取。删除工程前请单独备份私有目录，尤其注意清理忽略文件的 Git 命令。
 - 兼容旧版 `relay.py DATABASE command`。旧库不会自动移动或合并。原始会话文件仍由 Codex 管理。
 
-## 一次接力
+## 兼容旧版的手动工作流
 
 在工程根目录执行。示例使用 POSIX shell。替换会话路径和导入时打印的任务 ID。
 
@@ -111,9 +162,9 @@ python3 -B -m unittest -v
 python3 -B bench.py
 ```
 
-请在源码目录执行测试。测试与基准使用合成数据，不访问模型。自动检查覆盖引用归属、原文匹配、按键覆盖、批次重放和中断恢复等。它无法判断模型是否正确理解否定、假设、同意范围，或是否漏掉关键信息。应用前应复核提案。使用空 operations 也会将整批标记为已审阅。
+请在源码目录执行测试。测试与基准使用合成数据，不访问模型。自动检查覆盖引用归属、原文匹配、按键覆盖、批次重放和中断恢复等。程序无法判断模型是否正确理解否定、假设、同意范围，或是否漏掉关键信息。应用前应复核提案。使用空 operations 也会将整批标记为已审阅。
 
-数据库、提案、交接和命令输出可能含敏感明文。仅导入和处理允许用于该任务、允许发送至对应模型的数据。review 使用临时工作目录和只读沙箱，忽略用户 config.toml，沿用 CLI 登录状态，并禁用若干工具和 Hook。它不会实现自动脱敏或保障完全离线。脚本不会修改全局配置。
+数据库、提案、交接和命令输出可能含敏感明文。仅导入和处理允许用于该任务、允许发送至对应模型的数据。review 和后台提取使用临时工作目录和只读沙箱，忽略用户 config.toml，沿用 CLI 登录状态，并禁用若干工具和 Hook。它不会实现自动脱敏或保障完全离线。脚本不会修改全局配置。
 
 再次导入同一文件时校验旧前缀，只写新增完整行。旧前缀校验仍需读取旧字节。源文件重写时保留旧库，另建新库重新导入。
 

@@ -5,7 +5,7 @@ import json
 import os
 import subprocess
 import sys
-from . import __version__, storage, handoff, project
+from . import __version__, desktop, drafts, storage, handoff, project
 import sqlite3
 import unicodedata
 from pathlib import Path
@@ -31,6 +31,7 @@ def connect(path):
         CREATE VIRTUAL TABLE IF NOT EXISTS terms USING fts5(pairs, content='', detail=none);
     """)
     handoff.setup(db)
+    drafts.setup(db)
     return db
 
 
@@ -130,6 +131,18 @@ def main():
         if name == "status":
             command_parser.add_argument("--check", action="store_true",
                                         help="Inspect live hook discovery and trust using Codex CLI")
+    sub.add_parser("install-skill", help="Install the packaged skill in this project only")
+    auto = sub.add_parser("auto", help="Configure automatic draft generation on Stop")
+    auto.add_argument("mode", choices=["status", "on", "off"], nargs="?", default="status")
+    auto.add_argument("--min-chars", type=int)
+    draft = sub.add_parser("draft", help="Manage one pending review per task")
+    draft.add_argument("action", choices=["start", "show", "status", "apply", "discard"],
+                       nargs="?", default="status")
+    draft.add_argument("ticket", nargs="?")
+    sub.add_parser("_worker").add_argument("ticket")
+    snapshot = sub.add_parser("snapshot", help="Save a verified handoff or topic and print its path")
+    snapshot.add_argument("--only", nargs="+")
+    sub.add_parser("resume", help="Bind current chat to a full snapshot").add_argument("path", type=Path)
     sub.add_parser("_capture", help="Internal Codex hook entry point")
     sub.add_parser("sync", help="Index the current local chat without waiting for a hook")
     sub.add_parser("ingest").add_argument("file", type=Path)
@@ -164,12 +177,24 @@ def main():
     try:
         root = (args.project or (Path.cwd() if args.command == "init"
                                  else project.locate(Path.cwd()))).resolve(strict=True)
+        if args.command in ("install-skill", "auto", "resume"):
+            if args.task or args.database:
+                parser.error("Use only --project with this command")
+            if args.command == "install-skill":
+                print(desktop.install_skill(root))
+            elif args.command == "auto":
+                print(json.dumps(drafts.policy(root, args.mode, args.min_chars)))
+            else:
+                print(json.dumps(desktop.resume(root, args.path, connect), ensure_ascii=False))
+            return
         if args.command in management:
             if args.database or args.task:
                 parser.error("Project actions accept --project, not --task or --database")
             report = project.configure(root, args.command)
             if args.command == "status" and args.check:
                 report["codex"] = project.check_hooks(root)
+            report["skill"] = (root/".agents/skills/codex-relay/SKILL.md").is_file()
+            report["auto_review"] = bool(report["enabled"] and project.settings(root).get("auto_review"))
             print(json.dumps(report, indent=2, ensure_ascii=False))
             return
         if args.command == "sync":
@@ -182,17 +207,21 @@ def main():
             if meta["id"] != thread or not Path(meta["cwd"]).resolve().is_relative_to(root):
                 parser.error("Current transcript is from a different project")
             args.command = "ingest"
-    except (KeyError, ValueError, TypeError, OSError, AttributeError) as error:
+    except (KeyError, ValueError, TypeError, OSError, AttributeError, sqlite3.Error) as error:
         parser.error(str(error))
+    if args.database and args.command in ("draft", "_worker", "snapshot"):
+        parser.error("This command needs a project task database")
     if args.database is not None:
         if args.task is not None or args.project is not None:
             parser.error("Do not combine --database with --task or --project")
     else:
         try:
             task = storage.choose_task(args.task, getattr(args, "file", None))
+            if args.task is None:
+                task = desktop.route(root, task)
             args.database = storage.database_path(root, task,
                                                   create=args.command == "ingest")
-        except (OSError, ValueError, KeyError, TypeError) as error:
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
             parser.error(str(error))
         if args.command == "ingest":
             print(f"Task: {task} ({args.database.parent})", file=sys.stderr)
@@ -207,7 +236,18 @@ def main():
         parser.error(f"Task database not found: {args.database}")
     db = connect(args.database)
     try:
-        if args.command == "ingest":
+        if args.command == "_worker":
+            drafts.run(db, root, args.ticket)
+        elif args.command == "draft":
+            if args.action == "start":
+                drafts.launch(db, root, task)
+            if args.action in ("apply", "discard"):
+                drafts.resolve(db, args.ticket, args.action == "apply")
+            info = drafts.inspect(db) if args.action == "show" else drafts.stats(db)
+            print(json.dumps(dict(info, task=task), indent=2, ensure_ascii=False))
+        elif args.command == "snapshot":
+            print(desktop.snapshot(db, folder, args.only))
+        elif args.command == "ingest":
             print(ingest(db, args.file))
         elif args.command == "search":
             for hit in search(db, args.query, args.role):

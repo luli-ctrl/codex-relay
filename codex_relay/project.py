@@ -10,7 +10,7 @@ import sys
 import tempfile
 import threading
 
-from . import storage
+from . import desktop, storage
 
 EVENTS = ("UserPromptSubmit", "Stop", "PreCompact", "SessionEnd")
 SETTINGS = ".codex-relay/config.json"
@@ -131,7 +131,7 @@ def session_file(session):
 
 def capture(project, event, connect, ingest):
     name = event.get("hook_event_name")
-    if name not in EVENTS or event.get("agent_id"):
+    if name not in EVENTS or event.get("agent_id") or os.getenv("RELAY_WORKER"):
         return
     cfg = settings(project)
     if not cfg.get("enabled") or cfg.get("command") != hook_command(project):
@@ -158,9 +158,13 @@ def capture(project, event, connect, ingest):
             return
         if not settings(project).get("enabled"):
             return
-        with closing(connect(storage.database_path(project, session, create=True))) as db:
+        task = desktop.route(project, session)
+        with closing(connect(storage.database_path(project, task, create=True))) as db:
             result["added"] = ingest(db, path, expected_session=session)
             result["status"] = "indexed"
+            if name == "Stop" and cfg.get("auto_review"):
+                from . import drafts
+                drafts.launch(db, project, task, automatic=True)
     except Exception as error:
         result.update(status="error", reason=type(error).__name__)
         raise

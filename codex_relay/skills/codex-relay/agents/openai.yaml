@@ -1,0 +1,4 @@
+interface:
+  display_name: "Codex Relay"
+  short_description: "在当前工程接力长对话、独立分题、回查原文并复核记忆提案"
+  default_prompt: "用 $codex-relay 整理当前任务，检查待审阅消息并准备交接。"
