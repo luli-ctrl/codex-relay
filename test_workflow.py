@@ -94,6 +94,52 @@ class Workflow(unittest.TestCase):
         drafts.run(self.db, self.root, ticket, demo)
         self.assertEqual(drafts.stats(self.db)["state"], "cancelled")
 
+    def test_preview_is_read_only_without_a_chat(self):
+        drafts.resolve(self.db, self.ready(), True)
+        full = desktop.snapshot(self.db, self.path.parent)
+        before = self.path.read_bytes()
+        with patch.dict(os.environ, {}, clear=True):
+            report = desktop.preview(self.root, full)
+        self.assertEqual(report["task"], "demo")
+        self.assertEqual(report["reviewed"], 2)
+        self.assertEqual(report["pending_after_snapshot"], 0)
+        self.assertEqual(report["handoff"]+"\n", full.read_text())
+        self.assertEqual(before, self.path.read_bytes())
+        self.assertFalse(desktop.registry(self.root).exists())
+
+    def test_preview_flags_new_user_input_without_echoing_it(self):
+        drafts.resolve(self.db, self.ready(), True)
+        full = desktop.snapshot(self.db, self.path.parent)
+        with self.file.open("a") as f:
+            f.write(record("新的限制")+record("收到", "assistant"))
+        ingest(self.db, self.file)
+        report = desktop.preview(self.root, full)
+        self.assertEqual(report["pending_after_snapshot"], 2)
+        self.assertEqual(report["pending_user_messages"], 1)
+        self.assertNotIn("新的限制", str(report))
+        self.assertEqual(desktop.route(self.root, "demo"), "demo")
+        self.assertEqual(desktop.route(self.root, "next"), "next")
+        op = dict(demo(None)[0], action="UPDATE", source="3", value="新的限制", quote="新的限制")
+        handoff.apply(self.db, handoff.propose(self.db, lambda _: [op]))
+        with self.assertRaisesRegex(ValueError, "current full"):
+            desktop.preview(self.root, full)
+
+    def test_preview_rejects_topic_modified_and_foreign_snapshots(self):
+        drafts.resolve(self.db, self.ready(), True)
+        full = desktop.snapshot(self.db, self.path.parent)
+        topic = desktop.snapshot(self.db, self.path.parent, ["storage"])
+        other = self.root/"other"
+        other.mkdir()
+        with self.assertRaises(ValueError):
+            desktop.preview(other, full)
+        self.assertFalse((other/".codex-relay").exists())
+        with self.assertRaises(ValueError):
+            desktop.preview(self.root, topic)
+        full.write_text("edited")
+        with self.assertRaises(ValueError):
+            desktop.preview(self.root, full)
+        self.assertFalse(desktop.registry(self.root).exists())
+
     def test_task_resume_and_subsequent_hook(self):
         drafts.resolve(self.db, self.ready(), True)
         folder = self.path.parent

@@ -21,6 +21,20 @@ def grams(s):
     return [f"g{ord(a):x}z{ord(b):x}" for a, b in zip(s, s[1:])]
 
 
+def _user_parts(row, role, body):
+    if role != "user" or not body.lstrip().startswith(
+            ("# Response annotations:", "<send_user_message_question_reply>")):
+        return None
+    try:
+        parts = list(handoff.split_message(row, role, body))
+        if any(not isinstance(p.get(k, ""), str) for p in parts for k in ("text", "selection")):
+            return []
+        return parts
+    except (ValueError, TypeError, KeyError, AttributeError):
+        # Retain the raw record for review without attributing malformed quotes to the user.
+        return []
+
+
 def connect(path):
     db = sqlite3.connect(path, timeout=10)
     db.executescript("""
@@ -80,6 +94,10 @@ def ingest(db, path, expected_session=None):
                 continue
             row = db.execute("INSERT INTO messages VALUES(?,?,?,?)",
                              (session, line, role, body)).lastrowid
+            parts = _user_parts(row, role, body)
+            if parts:
+                # Index decoded JSON text, including Unicode escaped by the client.
+                body = "\n".join(p.get(k, "") for p in parts for k in ("text", "selection"))
             db.execute("INSERT INTO terms(rowid,pairs) VALUES(?,?)",
                        (row, " ".join(set(grams(body)))))
             added += 1
@@ -88,12 +106,40 @@ def ingest(db, path, expected_session=None):
         return added
 
 
+def _excerpt(text, words):
+    offset = next((text.index(w) for w in words if w in text), 0)
+    start = max(0, offset - 65)
+    return text[start:start+190]
+
+
+def _matches(row, role, body, words):
+    parts = _user_parts(row, role, body)
+    if parts is None:
+        text = normalize(body)
+        if all(w in text for w in words):
+            yield dict(excerpt=_excerpt(text, words))
+        return
+    if not parts:
+        if all(w in normalize(body) for w in words):
+            yield dict(excerpt="", matched_in="unparsed")
+        return
+    for part in parts:
+        text = normalize(part["text"])
+        selection = normalize(part.get("selection", ""))
+        if not all(w in text or w in selection for w in words):
+            continue
+        where = "text" if all(w in text for w in words) else (
+            "selection" if all(w in selection for w in words) else "both")
+        yield dict(source=part["id"], matched_in=where, excerpt=_excerpt(text, words),
+                   selection_excerpt=_excerpt(selection, words))
+
+
 def search(db, query, role=None, limit=10):
     words = normalize(query).split()
     if not words:
         raise ValueError("Empty query")
     tokens = sorted({g for w in words for g in grams(w)})
-    sql = "SELECT session,line,role,body FROM messages m"
+    sql = "SELECT m.rowid,session,line,role,body FROM messages m"
     args = []
     filters = []
     if tokens:
@@ -106,11 +152,9 @@ def search(db, query, role=None, limit=10):
     if filters:
         sql += " WHERE " + " AND ".join(filters)
     sql += " ORDER BY " + ("rank, " if tokens else "") + "m.rowid DESC"
-    for session, line, source, body in db.execute(sql, args):
-        normalized = normalize(body)
-        if all(w in normalized for w in words):
-            start = max(0, normalized.index(words[0]) - 65)
-            yield dict(session=session, line=line, role=source, excerpt=normalized[start:start+190])
+    for row, session, line, source, body in db.execute(sql, args):
+        for match in _matches(row, source, body, words):
+            yield dict(session=session, line=line, role=source, **match)
             limit -= 1
             if limit <= 0:
                 return
@@ -142,6 +186,7 @@ def main():
     sub.add_parser("_worker").add_argument("ticket")
     snapshot = sub.add_parser("snapshot", help="Save a verified handoff or topic and print its path")
     snapshot.add_argument("--only", nargs="+")
+    sub.add_parser("preview", help="Verify a full snapshot without taking over").add_argument("path", type=Path)
     sub.add_parser("resume", help="Bind current chat to a full snapshot").add_argument("path", type=Path)
     sub.add_parser("_capture", help="Internal Codex hook entry point")
     sub.add_parser("sync", help="Index the current local chat without waiting for a hook")
@@ -177,13 +222,15 @@ def main():
     try:
         root = (args.project or (Path.cwd() if args.command == "init"
                                  else project.locate(Path.cwd()))).resolve(strict=True)
-        if args.command in ("install-skill", "auto", "resume"):
+        if args.command in ("install-skill", "auto", "preview", "resume"):
             if args.task or args.database:
                 parser.error("Use only --project with this command")
             if args.command == "install-skill":
                 print(desktop.install_skill(root))
             elif args.command == "auto":
                 print(json.dumps(drafts.policy(root, args.mode, args.min_chars)))
+            elif args.command == "preview":
+                print(json.dumps(desktop.preview(root, args.path), ensure_ascii=False))
             else:
                 print(json.dumps(desktop.resume(root, args.path, connect), ensure_ascii=False))
             return

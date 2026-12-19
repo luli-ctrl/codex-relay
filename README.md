@@ -65,11 +65,15 @@ relay draft apply TICKET
 relay snapshot
 # 只输出指定事项，替换为实际的 key
 relay snapshot --only project.goal storage.choice
-# 在新聊天中运行，只接受完整交接文件的绝对路径
+# 只读检查完整快照，无需接管任务
+relay preview /absolute/path/to/handoff-xxxxxxxxxxxxxxxxxxxx.md
+# 用户明确要求接管时，才在新聊天中执行
 relay resume /absolute/path/to/handoff-xxxxxxxxxxxxxxxxxxxx.md
 ```
 
-快照按内容命名，已有文件不会被覆盖。只要还有未审阅记录，新快照就会被阻止。恢复时会核对文件、任务目录和当前有效记忆。快照后若另有新增未审阅记录，返回 pending_after_snapshot 计数。旧聊天停止默认写入，仍可用显式 `--task` 读取。分题只在新聊天读取 topic 文件，不能用于绑定，也不会自动回写主线。多个聊天共享同一目录的代码改动。
+快照按内容命名，已有文件不会被覆盖。只要还有未审阅记录，新快照就会被阻止。`preview` 和 `resume` 都会核对工程、文件和当前交接正文。两者返回已审阅位置 `reviewed`、已入库但未审阅的消息总数 `pending_after_snapshot` 及其中的用户消息数 `pending_user_messages`。这些数字不覆盖未采集的对话。若有新的用户消息，先在原聊天核对要求并更新交接。
+
+`preview` 以只读方式打开任务库，无需当前聊天 ID，不改变绑定。`resume` 会让旧聊天停止默认写入，仍可用显式 `--task` 读取。分题只在新聊天读取 topic 文件，不能用于绑定，也不会自动回写主线。多个聊天共享同一目录的代码改动。
 
 ## 四层记忆怎么放
 
@@ -172,6 +176,7 @@ python3 -B bench.py
 
 - 读取以 session_meta 开头的 Codex JSONL 中 response_item.message 的用户和助手文本。按前缀跳过部分环境消息，识别可能有误。未覆盖工具、图片、附件和其他事件格式。角色标签不能单独证明用户授权。
 - 统一 Unicode 和大小写，按相邻双字符建立倒排索引，FTS5 选出候选，再检查连续子串。空格分开的词必须全部出现。单字独立查询会扫描消息。返回规范化片段、会话 ID 和原始行号。没有语义检索。
+- 检索用户批注和选择题时，`excerpt` 显示用户写的文字，`selection_excerpt` 显示被引用的段落或问题。`matched_in` 标明命中正文、引用或两者组合（`text`、`selection`、`both`）。同一条消息的不同批注分别匹配。`unparsed` 表示格式异常，需回查原文。旧索引中以 Unicode 转义存储的批注可能漏检，可将原始记录重新导入独立空库验证。
 - [官方 Hook 文档](https://learn.chatgpt.com/docs/hooks) 明确提示 transcript_path 可为空、文件格式可能变化。此解析器是实验性适配器。正式版应优先使用 [App Server](https://learn.chatgpt.com/docs/app-server) 支持的历史读取接口，按客户端版本探测能力。
 
 ## 后续计划

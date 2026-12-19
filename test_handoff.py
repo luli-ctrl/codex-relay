@@ -62,6 +62,32 @@ class TestHandoff(unittest.TestCase):
         self.assertEqual(proof["message"]["selection"], "独立提取")
         self.assertNotIn("本地模型", json.dumps(proof, ensure_ascii=False))
 
+    def test_search_distinguishes_user_comment_from_selection(self):
+        notes = [{"text":"走远端", "annotation":"不可行"},
+                 {"text":"独立提取", "annotation":"我同意"}]
+        self.add("# Response annotations:\n<response-annotations>\n" + json.dumps(notes)
+                 + "\n</response-annotations>\n## My request:\n继续")
+        hit, = search(self.db, "独立提取", "user")
+        self.assertEqual(hit["excerpt"], "我同意")
+        self.assertEqual(hit["selection_excerpt"], "独立提取")
+        self.assertEqual(hit["source"], "2.2")
+        self.assertEqual(hit["matched_in"], "selection")
+        self.assertFalse(list(search(self.db, "独立提取 不可行")))
+        self.assertEqual(next(search(self.db, "继续"))["source"], "2")
+        self.assertEqual(next(search(self.db, "独立 我同意"))["matched_in"], "both")
+
+    def test_search_question_and_invalid_wrapper(self):
+        self.add('<send_user_message_question_reply>\n[{"question":"全部启用？","answer":"仅当前"}]'
+                 '\n</send_user_message_question_reply>')
+        hit, = search(self.db, "全部启用", "user")
+        self.assertEqual(hit["excerpt"], "仅当前")
+        self.assertEqual(hit["matched_in"], "selection")
+        self.assertEqual(next(search(self.db, "仅当前"))["matched_in"], "text")
+        self.add("# Response annotations:\n<response-annotations>损坏")
+        hit, = search(self.db, "损坏")
+        self.assertEqual(hit["matched_in"], "unparsed")
+        self.assertEqual(hit["excerpt"], "")
+
     def test_role_and_atomicity(self):
         self.add("我建议走远端", "assistant")
         first = change("1", "本地缓存", "本地缓存")

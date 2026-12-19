@@ -212,10 +212,17 @@ def apply_locked(db, plan):
 
 
 def render(db, only=None, budget=2000, *, allow_pending=False):
+    return render_with_status(db, only, budget, allow_pending=allow_pending)["handoff"]
+
+
+def render_with_status(db, only=None, budget=2000, *, allow_pending=False):
+    """Read the reviewed state and the pending counts from one SQLite snapshot."""
     with db:
         db.execute("BEGIN")
         cursor = db.execute("SELECT cursor FROM review_state").fetchone()[0]
-        pending = db.execute("SELECT count(*) FROM messages WHERE rowid>?", (cursor,)).fetchone()[0]
+        pending, users = db.execute(
+            "SELECT count(*),count(CASE WHEN role='user' THEN 1 END) FROM messages WHERE rowid>?",
+            (cursor,)).fetchone()
         items = current(db)
     if (pending and not allow_pending) or not cursor:
         raise ValueError(f"Not ready: {pending} pending messages, reviewed through {cursor}")
@@ -235,7 +242,8 @@ def render(db, only=None, budget=2000, *, allow_pending=False):
     text = "\n".join(lines)
     if len(text) > budget:
         raise ValueError(f"Handoff needs {len(text)} characters. Narrow --only or increase --budget.")
-    return text
+    return dict(handoff=text, reviewed=cursor, pending_after_snapshot=pending,
+                pending_user_messages=users)
 
 
 def evidence(db, key):

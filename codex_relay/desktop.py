@@ -62,13 +62,31 @@ def snapshot(db, folder, only=None):
     return output
 
 
+def _snapshot_database(root, path):
+    task = storage.task_name(path.parent.name)
+    database = storage.database_path(root, task)
+    if (path.parent != database.parent or path.is_symlink() or not path.is_file()
+            or not database.is_file()):
+        raise ValueError("Expected a snapshot in this project's task folder")
+    return database
+
+
+def preview(root, path):
+    """Verify a full handoff without initializing databases or routing a chat."""
+    database = _snapshot_database(root, path)
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+        report = handoff.render_with_status(db, allow_pending=True)
+    text = report["handoff"]
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    if path.name != f"handoff-{digest[:20]}.md" or path.read_text(encoding="utf8") != text+"\n":
+        raise ValueError("Expected an unmodified, current full snapshot")
+    return dict(task=database.parent.name, **report)
+
+
 def resume(root, path, connect):
     """Only an explicit request to resume a full, current snapshot can transfer ownership."""
     session = storage.choose_task()
-    task = storage.task_name(path.parent.name)
-    database = storage.database_path(root, task)
-    if path.is_symlink() or path.absolute().parent != database.parent or not database.is_file():
-        raise ValueError("Expected a snapshot in this project's task folder")
+    task = _snapshot_database(root, path).parent.name
     with closing(sqlite3.connect(registry(root))) as bindings, bindings:
         bindings.execute("""CREATE TABLE IF NOT EXISTS bindings(
                            session TEXT PRIMARY KEY, task TEXT NOT NULL, active INTEGER NOT NULL)""")
@@ -84,13 +102,8 @@ def resume(root, path, connect):
                     prompts = db.execute("SELECT count(*) FROM messages WHERE role='user'").fetchone()[0]
                     if reviewed or prompts > 1:
                         raise ValueError("Destination already has history. Use a fresh chat.")
-        with closing(connect(database)) as db:
-            text = handoff.render(db, allow_pending=True)
-            digest = hashlib.sha256(text.encode()).hexdigest()
-            if path.name != f"handoff-{digest[:20]}.md" or path.read_text(encoding="utf8") != text+"\n":
-                raise ValueError("Only an unmodified, current full snapshot can be resumed")
-            pending = db.execute("SELECT count(*) FROM messages WHERE rowid>(SELECT cursor FROM review_state)").fetchone()[0]
+        report = preview(root, path)
         bindings.execute("INSERT OR IGNORE INTO bindings VALUES(?,?,0)", (task, task))
         bindings.execute("UPDATE bindings SET active=0 WHERE task=?", (task,))
         bindings.execute("INSERT OR REPLACE INTO bindings VALUES(?,?,1)", (session, task))
-    return dict(task=task, pending_after_snapshot=pending, handoff=text)
+    return report
