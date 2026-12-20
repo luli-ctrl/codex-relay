@@ -129,6 +129,21 @@ def session_file(session):
     return paths[0]
 
 
+def belongs_to(root, payload):
+    cwd = Path(payload["cwd"])
+    if not cwd.is_absolute():
+        return False
+    cwd = cwd.resolve()
+    if not cwd.is_relative_to(root):
+        return False
+    # A nested Relay workspace owns its own conversations, even when disabled.
+    while cwd != root:
+        if (cwd/SETTINGS).is_file():
+            return False
+        cwd = cwd.parent
+    return True
+
+
 def capture(project, event, connect, ingest):
     name = event.get("hook_event_name")
     if name not in EVENTS or event.get("agent_id") or os.getenv("RELAY_WORKER"):
@@ -142,10 +157,15 @@ def capture(project, event, connect, ingest):
     session = storage.task_name(event["session_id"])
     result = dict(event=name, session=session, time=datetime.now(timezone.utc).isoformat(timespec="seconds"))
     try:
-        if not event.get("transcript_path"):
-            result["status"] = "no_transcript"
-            return
-        path = Path(event["transcript_path"])
+        if event.get("transcript_path"):
+            path = Path(event["transcript_path"])
+        else:
+            try:
+                path = session_file(session)
+            except ValueError:
+                result["status"] = "no_transcript"
+                return
+            result["source"] = "session_id"
         if not path.is_absolute() or not path.is_file():
             result["status"] = "not_yet_available"
             return
@@ -153,14 +173,14 @@ def capture(project, event, connect, ingest):
             meta = json.loads(stream.readline())
         payload = meta["payload"]
         if (meta["type"] != "session_meta" or payload["id"] != session or
-                not Path(payload["cwd"]).resolve().is_relative_to(project)):
+                not belongs_to(project, payload)):
             result["status"] = "source_mismatch"
             return
         if not settings(project).get("enabled"):
             return
         task = desktop.route(project, session)
         with closing(connect(storage.database_path(project, task, create=True))) as db:
-            result["added"] = ingest(db, path, expected_session=session)
+            result["added"] = ingest(db, path, expected_session=session, root=project)
             result["status"] = "indexed"
             if name == "Stop" and cfg.get("auto_review"):
                 from . import drafts

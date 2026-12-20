@@ -19,9 +19,22 @@ relay status --check
 3. 重新打开工程会话。`relay status` 显示配置与最近一次采集，不代表已获信任。`relay status --check` 临时启动本机 Codex App Server 调用 `hooks/list`，核对检测数量、信任状态和警告，不申请信任、不调用模型。确认真实消息入库还要查看 last_capture 以及实际检索结果。
 4. `relay disable` 移除本工程中未被手改的 Relay 事件，并保留任务数据。`relay enable` 恢复配置。卸载 CLI 前先对各启用工程执行 disable，再通过原安装工具卸载。
 
-启用后，UserPromptSubmit、Stop、PreCompact、SessionEnd 在本地按当前 session_id 导入已落盘的完整消息行。兼容本机 Codex CLI 0.147.0，使用 3 秒超时的同步 Hook，不在回调中提取记忆。若回调发生时消息还没写完、文件很大超时或历史暂不可用，下次导入会从上次成功位置继续。没有 transcript_path 时不会把 prompt 原文额外写入日志。关闭自动采集不会禁用手工命令。
+启用后，UserPromptSubmit、Stop、PreCompact、SessionEnd 在本地按当前 session_id 导入已落盘的完整消息行。兼容本机 Codex CLI 0.147.0，使用 3 秒超时的同步 Hook，不在回调中提取记忆。若回调发生时消息还没写完、文件很大超时或历史暂不可用，下次导入会从上次成功位置继续。没有 transcript_path 时，仅在本机能按 session_id 找到唯一记录且会话和工程校验通过时补采。关闭自动采集不会禁用手工命令。
 
 在 Codex 对话内可运行 `relay sync`，依据 CODEX_THREAD_ID 定位当前工程会话，显式补采并输出新增消息数。普通终端可使用 `relay ingest /path/to/rollout.jsonl`。未绑定的聊天各自建库。执行 `relay resume` 后，当前聊天的采集和查询默认跟随原任务。评审和交接前先完成补采。
+
+## 检查当前对话有没有漏采
+
+在原对话中执行 `relay status --check`。工程级 `last_capture` 可能来自另一个聊天。`current_chat` 只读核对当前对话的本地记录和对应任务库。默认任务的 `relay draft status` 也显示这项检查。
+
+| 字段 | 含义 |
+|---|---|
+| `missing` | 当前聊天已写入原始文件、还未导入的可识别消息数 |
+| `missing_user_messages` | 上述消息中用户消息的数量 |
+| `pending_review` | 已经导入该任务、仍待审阅的消息数 |
+| `state` | `current` 已追上完整记录，`behind` 有缺口，`incomplete` 尾行未写完，`unavailable` 无法核验，`no_current_chat` 缺少会话 ID |
+
+例如 `pending_review=0`、`missing_user_messages=1` 表示还有一条用户消息未入库。先执行 `relay sync`，再核对 `relay pending`。检查仅覆盖读取时已落盘、解析器支持的文本，无法证明 Hook 始终在线。
 
 ## 桌面端使用
 
@@ -70,6 +83,8 @@ relay preview /absolute/path/to/handoff-xxxxxxxxxxxxxxxxxxxx.md
 # 用户明确要求接管时，才在新聊天中执行
 relay resume /absolute/path/to/handoff-xxxxxxxxxxxxxxxxxxxx.md
 ```
+
+启用工程后，从当前对话执行 `snapshot` 或 `handoff` 时默认先补采。发现新增消息时，先入库并等待审阅，不自动调用模型。找不到唯一会话、工程不匹配、旧文件被改写或尾行尚未写完时暂停导出。显式 `--task`、旧版数据库或停用工程的导出只读取已有索引，需自行确认补采范围。
 
 快照按内容命名，已有文件不会被覆盖。只要还有未审阅记录，新快照就会被阻止。`preview` 和 `resume` 都会核对工程、文件和当前交接正文。两者返回已审阅位置 `reviewed`、已入库但未审阅的消息总数 `pending_after_snapshot` 及其中的用户消息数 `pending_user_messages`。这些数字不覆盖未采集的对话。若有新的用户消息，先在原聊天核对要求并更新交接。
 
@@ -159,6 +174,25 @@ relay --task "$id" handoff --only project.goal storage.choice -o "$task/topic.md
 
 分题输出只筛选交接文本。请给分题另用独立数据库，切勿直接复用主库。尚未实现自动复制可见历史、权限隔离或合并结论。同目录文件修改仍然共享。
 
+## 硅基流动语义检索（可选）
+
+普通 `relay search`、采集 Hook 和生成快照均不调用硅基流动。查询前先检查当前任务和允许外发的内容。只给需要联网的进程提供环境变量 `SILICONFLOW_API_KEY`，不要把密钥放进仓库、聊天或命令行参数。
+
+```sh
+# 只统计当前任务已入库的用户消息，无网络请求
+relay embed --role user --limit 64
+# 确认允许发送后，向硅基流动发送最多 64 个尚未缓存的片段
+relay embed --role user --limit 64 --send
+# 有对应向量时仅发送查询文本和检索指令，在本机排序
+relay search '当时为什么放弃这个选项' --role user --hybrid
+```
+
+- 不指定角色会处理当前任务中的用户和助手消息。用户批注可能包含被引用的助手文字。角色过滤不构成保密边界。外部服务可能计费。新入库文本及向量输入遮蔽部分常见密钥格式，无法自动识别所有敏感信息，不修改原始会话文件或清理旧数据库。
+- 默认使用 `Qwen/Qwen3-Embedding-4B`，1024 维。可在建库和检索时同时指定 `--model` 选择同系列 8B、0.6B 或 `BAAI/bge-m3`。不同模型的向量分开存放。已有 8B 索引可继续用 `--model Qwen/Qwen3-Embedding-8B` 检索。接口参数参见[硅基流动文档](https://api-docs.siliconflow.cn/docs/api/embeddings-post)。
+- 每段正文最多 800 字符，相邻段重叠 80 字符，批注额外附最多 200 字符引用。每批最多 8 段。成功的批次保存在任务 SQLite 中，相同内容只编码一次。重复运行直到 `remaining` 为 0。只覆盖已导入且能解析的文字。不会自动补发新消息。
+- 混合搜索用余弦相似度遍历本地向量，按原始消息或批注去重，用倒数排名融合合并关键词与向量结果。`via` 标明命中渠道。索引不完整时提示缺口。未建库、密钥缺失或 API 失败时提示原因并回退到本地关键词检索。检索相似性不代表用户已确认该观点。
+- 可用 `python3 -B bench_embeddings.py --send` 对比四个模型。加上 `--project-cases` 测试 16 道含相似干扰项的项目问题。该脚本仅发送内置合成样本，可能产生费用。指标只反映样本上的纯向量检索效果。核对决策时请查看多个候选、来源行号及 `relay show KEY` 中的当前结论，避免把旧提案当作现行要求。
+
 ## 验证与边界
 
 ```sh
@@ -175,12 +209,12 @@ python3 -B bench.py
 ## 已实现的范围
 
 - 读取以 session_meta 开头的 Codex JSONL 中 response_item.message 的用户和助手文本。按前缀跳过部分环境消息，识别可能有误。未覆盖工具、图片、附件和其他事件格式。角色标签不能单独证明用户授权。
-- 统一 Unicode 和大小写，按相邻双字符建立倒排索引，FTS5 选出候选，再检查连续子串。空格分开的词必须全部出现。单字独立查询会扫描消息。返回规范化片段、会话 ID 和原始行号。没有语义检索。
+- 本地关键词搜索统一 Unicode 和大小写，按相邻双字符建立倒排索引，FTS5 选出候选，再检查连续子串。空格分开的词必须全部出现。单字独立查询会扫描消息。返回规范化片段、会话 ID 和原始行号。
 - 检索用户批注和选择题时，`excerpt` 显示用户写的文字，`selection_excerpt` 显示被引用的段落或问题。`matched_in` 标明命中正文、引用或两者组合（`text`、`selection`、`both`）。同一条消息的不同批注分别匹配。`unparsed` 表示格式异常，需回查原文。旧索引中以 Unicode 转义存储的批注可能漏检，可将原始记录重新导入独立空库验证。
 - [官方 Hook 文档](https://learn.chatgpt.com/docs/hooks) 明确提示 transcript_path 可为空、文件格式可能变化。此解析器是实验性适配器。正式版应优先使用 [App Server](https://learn.chatgpt.com/docs/app-server) 支持的历史读取接口，按客户端版本探测能力。
 
 ## 后续计划
 
-- 自动补采、遗漏检测、分题来源范围和接力时点管理。
-- 可选 Embedding API 和本地检索融合，按任务限制检索范围。
+- 桌面端持续采集验证、分题来源范围和接力时点管理。
+- 扩大混合检索评测集，验证大任务的查询延迟与召回率。
 - 增加跨设备私有数据迁移和多平台测试。

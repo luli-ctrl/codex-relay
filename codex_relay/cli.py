@@ -1,11 +1,12 @@
 """Experimental local index. Use one database per task."""
 import argparse
+from contextlib import closing, nullcontext
 import hashlib
 import json
 import os
 import subprocess
 import sys
-from . import __version__, desktop, drafts, storage, handoff, project
+from . import __version__, desktop, drafts, storage, handoff, project, semantic, siliconflow
 import sqlite3
 import unicodedata
 from pathlib import Path
@@ -49,16 +50,20 @@ def connect(path):
     return db
 
 
-def ingest(db, path, expected_session=None):
-    with open(path, "rb") as src, db:
-        db.execute("BEGIN IMMEDIATE")
+def _scan(db, path, expected_session=None, *, root=None, write=False):
+    """Share prefix checks and filtering between read-only gap checks and ingestion."""
+    with open(path, "rb") as src:
         first = json.loads(src.readline())
         if first["type"] != "session_meta":
             raise ValueError("Expected Codex session_meta")
         session = first["payload"]["id"]
         if expected_session is not None and expected_session != session:
             raise ValueError("Unexpected transcript session")
-        state = db.execute("SELECT pos,line,digest FROM sources WHERE session=?", (session,)).fetchone()
+        if root is not None and not project.belongs_to(root, first["payload"]):
+            raise ValueError("Current transcript is from a different project")
+        state = None
+        if db is not None:
+            state = db.execute("SELECT pos,line,digest FROM sources WHERE session=?", (session,)).fetchone()
         src.seek(0)
         pos, line = 0, 0
         digest = hashlib.sha256()
@@ -73,9 +78,11 @@ def ingest(db, path, expected_session=None):
                 digest.update(block)
             if digest.hexdigest() != expected:
                 raise ValueError("Transcript changed. Rebuild into a fresh database.")
-        added = 0
+        added = users = 0
+        incomplete = False
         for raw in src:
             if not raw.endswith(b"\n"):
+                incomplete = True
                 break  # Writer may still be appending this record.
             digest.update(raw)
             line += 1
@@ -92,6 +99,11 @@ def ingest(db, path, expected_session=None):
             if not body or (role == "user" and body.lstrip().startswith(
                     ("<environment_context>", "# AGENTS.md instructions for "))):
                 continue
+            added += 1
+            users += role == "user"
+            if not write:
+                continue
+            body = siliconflow.redact(body)
             row = db.execute("INSERT INTO messages VALUES(?,?,?,?)",
                              (session, line, role, body)).lastrowid
             parts = _user_parts(row, role, body)
@@ -100,10 +112,46 @@ def ingest(db, path, expected_session=None):
                 body = "\n".join(p.get(k, "") for p in parts for k in ("text", "selection"))
             db.execute("INSERT INTO terms(rowid,pairs) VALUES(?,?)",
                        (row, " ".join(set(grams(body)))))
-            added += 1
-        db.execute("INSERT OR REPLACE INTO sources VALUES(?,?,?,?)",
-                   (session, pos, line, digest.hexdigest()))
-        return added
+        if write:
+            db.execute("INSERT OR REPLACE INTO sources VALUES(?,?,?,?)",
+                       (session, pos, line, digest.hexdigest()))
+        return added, users, incomplete
+
+
+def ingest(db, path, expected_session=None, *, root=None, require_complete=False):
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        added, _, incomplete = _scan(db, path, expected_session, root=root, write=True)
+    if require_complete and incomplete:
+        raise ValueError("Transcript ends with an incomplete line. Retry after it finishes writing.")
+    return added
+
+
+def coverage(root):
+    """Compare just this conversation to its routed index, without copying or indexing text."""
+    if not os.getenv("CODEX_THREAD_ID"):
+        return dict(state="no_current_chat")
+    try:
+        session = storage.choose_task()
+        task = desktop.route(root, session)
+        path = project.session_file(session)
+        database = storage.database_path(root, task)
+        reader = (closing(sqlite3.connect(database.as_uri()+"?mode=ro", uri=True))
+                  if database.is_file() else nullcontext(None))
+        with reader as db:
+            pending = 0
+            if db is not None:
+                db.execute("BEGIN")
+                pending = db.execute(
+                    "SELECT count(*) FROM messages WHERE rowid>(SELECT cursor FROM review_state)"
+                ).fetchone()[0]
+            missing, users, partial = _scan(db, path, session, root=root)
+        return dict(state="incomplete" if partial else "behind" if missing else "current",
+                    missing=missing, missing_user_messages=users, pending_review=pending,
+                    partial_line=partial)
+    except (KeyError, TypeError, ValueError, AttributeError, OSError, sqlite3.Error) as error:
+        # Never include raw transcript data in status output.
+        return dict(state="unavailable", reason=type(error).__name__)
 
 
 def _excerpt(text, words):
@@ -194,6 +242,16 @@ def main():
     find = sub.add_parser("search")
     find.add_argument("query")
     find.add_argument("--role", choices=("user", "assistant"))
+    find.add_argument("--hybrid", action="store_true",
+                      help="Send the query to SiliconFlow and combine local vector and keyword hits")
+    embed = sub.add_parser("embed", help="Preview task passages for SiliconFlow indexing")
+    embed.add_argument("--send", action="store_true",
+                       help="Send selected task passages to SiliconFlow for embedding")
+    embed.add_argument("--limit", type=int, default=64, help="Maximum new passages (default 64)")
+    embed.add_argument("--role", choices=("user", "assistant"))
+    for command_parser in (embed, find):
+        command_parser.add_argument("--model", choices=siliconflow.MODELS,
+                                    default=siliconflow.DEFAULT_MODEL)
     sub.add_parser("review", help="Send next batch to Codex CLI").add_argument("output", type=Path, nargs="?")
     sub.add_parser("apply").add_argument("plan", type=Path, nargs="?")
     sub.add_parser("list")
@@ -239,35 +297,42 @@ def main():
                 parser.error("Project actions accept --project, not --task or --database")
             report = project.configure(root, args.command)
             if args.command == "status" and args.check:
+                report["current_chat"] = coverage(root)
                 report["codex"] = project.check_hooks(root)
             report["skill"] = (root/".agents/skills/codex-relay/SKILL.md").is_file()
             report["auto_review"] = bool(report["enabled"] and project.settings(root).get("auto_review"))
             print(json.dumps(report, indent=2, ensure_ascii=False))
             return
-        if args.command == "sync":
+        auto_sync = (args.command in ("snapshot", "handoff") and args.task is None
+                     and args.database is None and project.settings(root).get("enabled"))
+        thread = None
+        if args.command == "sync" or auto_sync:
             if args.database:
                 parser.error("Use ingest for a custom database")
             thread = storage.choose_task()
             args.file = project.session_file(thread)
             with args.file.open("rb") as stream:
                 meta = json.loads(stream.readline())["payload"]
-            if meta["id"] != thread or not Path(meta["cwd"]).resolve().is_relative_to(root):
+            if meta["id"] != thread or not project.belongs_to(root, meta):
                 parser.error("Current transcript is from a different project")
-            args.command = "ingest"
+            if not auto_sync:
+                args.command = "ingest"
     except (KeyError, ValueError, TypeError, OSError, AttributeError, sqlite3.Error) as error:
         parser.error(str(error))
-    if args.database and args.command in ("draft", "_worker", "snapshot"):
+    if args.database and (args.command in ("draft", "_worker", "snapshot", "embed")
+                          or getattr(args, "hybrid", False)):
         parser.error("This command needs a project task database")
     if args.database is not None:
         if args.task is not None or args.project is not None:
             parser.error("Do not combine --database with --task or --project")
     else:
         try:
-            task = storage.choose_task(args.task, getattr(args, "file", None))
+            task = storage.choose_task(args.task if args.task is not None else thread,
+                                       getattr(args, "file", None))
             if args.task is None:
                 task = desktop.route(root, task)
             args.database = storage.database_path(root, task,
-                                                  create=args.command == "ingest")
+                                                  create=args.command == "ingest" or auto_sync)
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
             parser.error(str(error))
         if args.command == "ingest":
@@ -279,10 +344,14 @@ def main():
         args.plan = folder / "proposal.json"
     if args.command == "handoff" and args.o == Path("."):
         args.o = folder / ("topic.md" if args.only else "HANDOFF.md")
-    if args.command != "ingest" and not args.database.is_file():
+    if args.command != "ingest" and not auto_sync and not args.database.is_file():
         parser.error(f"Task database not found: {args.database}")
     db = connect(args.database)
     try:
+        if auto_sync:
+            added = ingest(db, args.file, thread, root=root, require_complete=True)
+            if added:
+                print(f"Synced {added} messages. Review with relay pending before export.", file=sys.stderr)
         if args.command == "_worker":
             drafts.run(db, root, args.ticket)
         elif args.command == "draft":
@@ -291,13 +360,23 @@ def main():
             if args.action in ("apply", "discard"):
                 drafts.resolve(db, args.ticket, args.action == "apply")
             info = drafts.inspect(db) if args.action == "show" else drafts.stats(db)
+            if args.action == "status" and args.task is None:
+                info["current_chat"] = coverage(root)
             print(json.dumps(dict(info, task=task), indent=2, ensure_ascii=False))
         elif args.command == "snapshot":
             print(desktop.snapshot(db, folder, args.only))
         elif args.command == "ingest":
-            print(ingest(db, args.file))
+            print(ingest(db, args.file, thread, root=root if thread else None))
+        elif args.command == "embed":
+            report = semantic.build(db, args.model, send=args.send, limit=args.limit, role=args.role)
+            print(json.dumps(report, indent=2))
         elif args.command == "search":
-            for hit in search(db, args.query, args.role):
+            hits = search(db, args.query, args.role, limit=30 if args.hybrid else 10)
+            if args.hybrid:
+                hits, warning = semantic.hybrid(db, args.query, list(hits), args.role, args.model)
+                if warning:
+                    print(warning, file=sys.stderr)
+            for hit in hits:
                 print(json.dumps(hit, ensure_ascii=False))
         elif args.command == "pending":
             work = handoff.batch(db)

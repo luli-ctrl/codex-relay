@@ -6,8 +6,10 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
-from codex_relay import project
+from codex_relay import handoff, project, storage
+from codex_relay.cli import connect, coverage
 from test_relay import record
 
 
@@ -74,12 +76,124 @@ class Lifecycle(unittest.TestCase):
 
     def test_skip_wrong_session_or_workspace(self):
         self.enable()
-        self.run_event(transcript_path=None)
+        self.run_event(transcript_path=None, session_id="missing")
         self.assertEqual(json.loads(self.cli("status"))["last_capture"]["status"], "no_transcript")
         self.run_event(session_id="other")
         self.run_event(cwd=str(self.root))
         self.run_event(agent_id="child")
         self.assertFalse((self.cwd/".codex-relay/tasks").exists())
+
+    def test_hook_without_path_uses_exact_unique_session(self):
+        self.enable()
+        self.run_event(transcript_path=None)
+        self.assertIn("用户需求", self.cli("search", "需求"))
+        status = json.loads(self.cli("status"))["last_capture"]
+        self.assertEqual((status["source"], status["added"]), ("session_id", 1))
+        self.transcript.with_name("rollout-duplicate-demo.jsonl").write_bytes(self.transcript.read_bytes())
+        self.run_event(transcript_path=None)
+        self.assertEqual(json.loads(self.cli("status"))["last_capture"]["status"], "no_transcript")
+        self.cli("snapshot", success=False)
+
+    def test_coverage_does_not_create_or_modify_index(self):
+        self.enable()
+        path = storage.database_path(self.cwd, "demo")
+        with patch.dict(os.environ, self.env):
+            first = coverage(self.cwd)
+            self.assertEqual(first["missing_user_messages"], 1)
+            self.assertFalse(path.exists())
+            self.cli("sync")
+            before = path.read_bytes()
+            self.assertEqual(coverage(self.cwd)["state"], "current")
+            with self.transcript.open("a") as f:
+                f.write(record("仅本机留存")+record("了解", "assistant"))
+            result = coverage(self.cwd)
+            self.assertEqual(result, dict(state="behind", missing=2, missing_user_messages=1,
+                                          pending_review=1, partial_line=False))
+            self.assertNotIn("仅本机留存", str(result))
+            self.assertEqual(before, path.read_bytes())
+            self.transcript.write_text(self.transcript.read_text().replace("demo", "wrong"))
+            self.assertEqual(coverage(self.cwd)["state"], "unavailable")
+            self.assertEqual(before, path.read_bytes())
+
+    def reviewed(self):
+        self.enable()
+        self.cli("sync")
+        db = connect(storage.database_path(self.cwd, "demo"))
+        try:
+            op = dict(action="ADD", key="goal", kind="goal", value="用户需求",
+                      source="1", quote="用户需求")
+            handoff.apply(db, handoff.propose(db, lambda _: [op]))
+        finally:
+            db.close()
+
+    def test_snapshot_catches_missed_correction_before_export(self):
+        self.reviewed()
+        with self.transcript.open("a") as f:
+            f.write(record("改为本地存储"))
+        status = json.loads(self.cli("draft", "status"))
+        self.assertEqual(status["pending"], 0)
+        self.assertEqual(status["current_chat"]["missing_user_messages"], 1)
+        self.cli("snapshot", success=False)
+        self.assertIn("改为本地存储", self.cli("search", "本地存储"))
+        self.assertEqual(json.loads(self.cli("draft", "status"))["pending"], 1)
+        self.assertEqual(self.cli("sync").strip(), "0")
+        self.assertFalse(list((self.cwd/".codex-relay/tasks/demo").glob("handoff-*.md")))
+
+    def test_snapshot_checks_rewritten_prefix_and_disabled_mode(self):
+        self.reviewed()
+        self.transcript.write_text(self.transcript.read_text().replace("input_text", "output_text"))
+        self.cli("snapshot", success=False)
+        with patch.dict(os.environ, self.env):
+            self.assertEqual(coverage(self.cwd)["state"], "unavailable")
+        self.cli("disable")
+        self.assertIn("用户需求", self.cli("handoff"))
+
+    def test_snapshot_after_resume_checks_new_chat_only(self):
+        self.reviewed()
+        full = self.cli("snapshot").strip()
+        self.env["CODEX_THREAD_ID"] = "next"
+        self.cli("resume", full)
+        path = self.transcript.with_name("rollout-new-next.jsonl")
+        meta = dict(type="session_meta", payload=dict(id="next", cwd=str(self.cwd)))
+        path.write_text(json.dumps(meta)+"\n"+record("新窗口修改需求"))
+        self.cli("snapshot", success=False)
+        self.assertIn("新窗口修改需求", self.cli("--task", "demo", "search", "新窗口"))
+        self.assertFalse(storage.database_path(self.cwd, "next").exists())
+        self.env["CODEX_THREAD_ID"] = "demo"
+        self.cli("snapshot", success=False)
+
+    def test_incomplete_tail_blocks_export_until_complete(self):
+        self.reviewed()
+        with self.transcript.open("a") as f:
+            f.write(record("未写完")[:-1])
+        with patch.dict(os.environ, self.env):
+            self.assertEqual(coverage(self.cwd)["state"], "incomplete")
+        self.cli("snapshot", success=False)
+        self.cli("handoff", success=False)
+        self.assertFalse(self.cli("search", "未写完"))
+        with self.transcript.open("a") as f:
+            f.write("\n")
+        self.cli("handoff", success=False)
+        self.assertIn("未写完", self.cli("search", "未写完"))
+
+    def test_explicit_task_export_never_ingests_other_chat(self):
+        self.reviewed()
+        self.assertTrue(Path(self.cli("snapshot").strip()).is_file())
+        self.env["CODEX_THREAD_ID"] = "unrelated"
+        self.assertIn("用户需求", self.cli("--task", "demo", "handoff"))
+        self.assertFalse(storage.database_path(self.cwd, "unrelated").exists())
+
+    def test_nested_transcript_does_not_leak_to_parent(self):
+        self.enable()
+        nested = self.cwd / "nested"
+        nested.mkdir()
+        self.cli("init", cwd=nested)
+        self.transcript.write_text(self.transcript.read_text().replace(str(self.cwd), str(nested)))
+        self.run_event(transcript_path=None)
+        self.assertEqual(json.loads(self.cli("status"))["last_capture"]["status"], "source_mismatch")
+        self.cli("sync", success=False)
+        self.cli("snapshot", success=False)
+        self.assertFalse(storage.database_path(self.cwd, "demo").exists())
 
     def test_nearest_enabled_project(self):
         self.enable()
