@@ -190,6 +190,31 @@ class Lifecycle(unittest.TestCase):
         self.env["CODEX_THREAD_ID"] = "demo"
         self.cli("snapshot", success=False)
 
+    def test_followup_sync_does_not_reactivate_a_chat(self):
+        self.reviewed()
+        full = self.cli("snapshot").strip()
+        self.env["CODEX_THREAD_ID"] = "next"
+        self.cli("resume", full)
+        self.env["CODEX_THREAD_ID"] = "demo"
+        with self.transcript.open("a") as f:
+            f.write(record("交接后补充要求"))
+        gap = json.loads(self.cli("gaps"))
+        self.assertFalse(gap["ok"])
+        self.assertEqual(gap["chats"][-1]["missing_user_messages"],1)
+        self.assertEqual(self.cli("sync").strip(),"1")
+        self.assertEqual(self.cli("--task","demo","sync").strip(),"0")
+        self.cli("--task","other","sync",success=False)
+        hit = json.loads(self.cli("search","补充要求"))
+        self.assertTrue(hit["followup"])
+        self.cli("include-followups",str(hit["followup_id"]),success=False)
+        self.cli("snapshot",success=False)
+        self.assertEqual(json.loads(self.cli("transfer","--status"))["state"],"handed_off")
+        self.env["CODEX_THREAD_ID"] = "next"
+        self.assertIsNone(json.loads(self.cli("pending")))
+        result = json.loads(self.cli("include-followups",str(hit["followup_id"])))
+        self.assertEqual(result,dict(queued=1,pending=1))
+        self.assertIn("交接后补充要求",self.cli("pending"))
+
     def test_incomplete_tail_blocks_export_until_complete(self):
         self.reviewed()
         with self.transcript.open("a") as f:
@@ -216,7 +241,11 @@ class Lifecycle(unittest.TestCase):
         nested = self.cwd / "nested"
         nested.mkdir()
         self.cli("init", cwd=nested)
-        self.transcript.write_text(self.transcript.read_text().replace(str(self.cwd), str(nested)))
+        header, body = self.transcript.read_text().split("\n", 1)
+        meta = json.loads(header)
+        meta["payload"]["cwd"] = str(nested)
+        self.transcript.write_text(json.dumps(meta) + "\n" + body)
+        self.assertEqual(json.loads(self.transcript.read_text().splitlines()[0])["payload"]["cwd"], str(nested))
         self.run_event(transcript_path=None)
         self.assertEqual(json.loads(self.cli("status"))["last_capture"]["status"], "source_mismatch")
         self.cli("sync", success=False)

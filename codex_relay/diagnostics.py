@@ -168,6 +168,9 @@ def doctor(db, root, coverage):
         issues.append("broken_evidence")
     if db.execute("SELECT rowid FROM messages EXCEPT SELECT rowid FROM terms LIMIT 1").fetchone():
         issues.append("missing_index_entries")
+    if (db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='followups'").fetchone()
+            and db.execute("SELECT -id FROM followups EXCEPT SELECT rowid FROM terms LIMIT 1").fetchone()):
+        issues.append("missing_followup_index_entries")
     if db.execute("SELECT count(*) FROM messages").fetchone()[0] < stats["reviewed"]:
         issues.append("invalid_cursor")
     for repo, cursor, raw in db.execute("SELECT repo,reviewed,snapshot FROM checkpoints"):

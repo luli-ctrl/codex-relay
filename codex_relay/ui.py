@@ -1,4 +1,4 @@
-"""Local, project-scoped memory browser. Only explicit draft decisions can write."""
+"""Local, project-scoped memory browser. Only explicit draft decisions and gap repairs can write."""
 from contextlib import closing, contextmanager
 import hashlib
 from http.client import HTTPConnection, HTTPException
@@ -89,10 +89,15 @@ def overview(db, root, task):
         if task == owner:
             chats.setdefault(session, dict(id=session, count=0))["active"] = active
     names = tables(db)
+    followups = 0
+    if "followups" in names:
+        for sid, count in db.execute("SELECT session,count(*) FROM followups WHERE included_as IS NULL GROUP BY session"):
+            chats.setdefault(sid, dict(id=sid, count=0))["count"] += count
+            followups += count
     origin = (db.execute("SELECT parent,baseline FROM branch_origin").fetchone()
               if "branch_origin" in names else None)
     stats = drafts.stats(db) if "draft" in names else dict(state="idle", pending=0)
-    return dict(memory=handoff.current(db), chats=list(chats.values()),
+    return dict(memory=handoff.current(db), chats=list(chats.values()), followups=followups,
                 parent=origin[0] if origin else parents.get(task),
                 inherited=sorted(json.loads(origin[1])) if origin else [],
                 children=sorted(c for c, p in parents.items() if p == task),
@@ -117,7 +122,9 @@ def history(db, params):
             ) ORDER BY id DESC""", (session, focus, session, focus))
     else:
         rows = cli.message_rows(db, words, params.get("role"), session=session,
-                                before=params.get("before"), after=cursor if params.get("pending") else 0)
+                                before=params.get("before"), after=cursor if params.get("pending") else 0,
+                                scope="main" if params.get("pending") else
+                                "followup" if params.get("followup") else "all")
     for row, session, line, role, body in rows:
         if words and not next(cli._matches(row, role, body, words), None):
             continue
@@ -125,6 +132,7 @@ def history(db, params):
             return dict(messages=records, before=records[-1]["row"])
         parts = cli._user_parts(row, role, body)
         records.append(dict(row=row, session=session, line=line, role=role, pending=row > cursor,
+                            followup=row < 0, followup_id=-row if row < 0 else None,
                             parts=parts or [dict(id=str(row), text=body)], unparsed=parts == []))
     return dict(messages=records, before=None)
 
@@ -162,6 +170,8 @@ def dispatch(root, default, params):
         return catalog(root, default)
     task = params["task"]
     path = storage.database_path(root, task)
+    if action in ("gaps", "repair"):
+        return cli.gaps(root, task, repair=action == "repair")
     write = action in ("apply", "discard")
     with database(path, write) as db:
         if action == "overview":

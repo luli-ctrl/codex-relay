@@ -1,5 +1,11 @@
 # Codex Relay release notes
 
+## 1.0.0rc6
+
+- Keep capturing and searching local follow-ups after a chat hands off its task. Require explicit selection by the active chat to queue follow-ups for main review.
+- Check and repair gaps across linked conversations in the CLI and browser. Recheck ownership before writes.
+- Construct nested workspace test records with JSON serialization so escaped Windows paths are updated correctly.
+
 ## 1.0.0rc5
 
 - Reuse the running project browser. Stop it from the page or with `relay ui --stop`.

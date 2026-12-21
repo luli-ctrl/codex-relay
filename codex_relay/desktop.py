@@ -9,6 +9,7 @@ from . import handoff, storage
 
 # Allow upgrading only unmodified files from previously distributed packages.
 _PREVIOUS_SKILLS = {
+    "f7b7dc02c8b20415e43d5c95efb0f5d4eef8d63b282f5d561ed25d9ff35176d1",
     "98b659f7cb67b7900b22f89e90dd4e3bb07b7bb8c9348dd5055c1c648fe7a808",
     "1ef1d61e4845a5fff25e4412d656db8ea62fb234cf8b1fb4cf40b7c58fa664aa",
     "3ff94576f512bc7e956dc463c1a4e9fba556a098095c9e99279bf91a18e7c84b",
@@ -53,18 +54,23 @@ def registry(root):
     return path
 
 
-def route(root, session):
-    """Previous windows stop automatic writes once a new window takes over."""
+def binding(root, session):
+    """Read the task and ownership without granting inactive chats write access."""
     path = registry(root)
-    if not path.exists():
-        return session
-    with closing(sqlite3.connect(path)) as bindings:
-        row = bindings.execute("SELECT task,active FROM bindings WHERE session=?", (session,)).fetchone()
-        if not row:
-            return session
-        if not row[1]:
-            raise ValueError("Conversation handed off. Use --task explicitly to inspect the prior task.")
-        return row[0]
+    if path.is_file():
+        with closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True)) as db:
+            row = db.execute("SELECT task,active FROM bindings WHERE session=?", (session,)).fetchone()
+            if row:
+                return storage.task_name(row[0]), bool(row[1])
+    return session, True
+
+
+def route(root, session):
+    """Only the active conversation can work on the main review stream."""
+    task, active = binding(root, session)
+    if not active:
+        raise ValueError("Conversation handed off. Use relay search or relay gaps to inspect local history.")
+    return task
 
 
 def snapshot(db, folder, only=None):

@@ -113,6 +113,125 @@ class Transfer(unittest.TestCase):
         self.assertEqual(drafts.stats(self.db)["pending"], 1)
         self.assertFalse(storage.database_path(self.project, "next").exists())
 
+    def test_retired_hook_is_local_only_and_searchable(self):
+        from codex_relay import cli, diagnostics, semantic, ui
+        self.accept(self.prepare()["code"])
+        drafts.policy(self.project, "on", 1, True)
+        before = drafts.stats(self.db)
+        cached = semantic.build(self.db, send=False)
+        note = '# Response annotations:\n<response-annotations>[{"text":"原方案","annotation":"更正证据"}]</response-annotations>'
+        with self.source.open("a") as f:
+            f.write(record("本地补充记录")+record(note)+record("答复记录","assistant"))
+        self.assertEqual(cli.coverage(self.project)["mode"], "followup")
+        with patch("codex_relay.autoembed.launch") as embed, patch("codex_relay.drafts.launch") as draft:
+            for event in project.EVENTS:
+                project.capture(self.project, dict(hook_event_name=event, session_id="first",
+                                cwd=str(self.project), transcript_path=str(self.source)), connect, ingest)
+            embed.assert_not_called()
+            draft.assert_not_called()
+        self.assertEqual(cli.coverage(self.project)["missing"], 0)
+        self.assertEqual(semantic.build(self.db, send=False), cached)
+        self.assertEqual(drafts.stats(self.db), before)
+        self.assertIsNone(handoff.batch(self.db))
+        self.assertEqual(handoff.current(self.db)[0]["value"], "采用本地缓存")
+        self.assertTrue(diagnostics.doctor(self.db,self.project,None)["ok"])
+        self.assertEqual(len(list(cli.search(self.db,"记录"))),2)
+        hits = list(cli.search(self.db,"更正证据",role="user"))
+        self.assertEqual(len(hits),1)
+        self.assertTrue(hits[0]["followup"])
+        self.assertEqual(hits[0]["selection_excerpt"], "原方案")
+        self.assertEqual(len(list(cli.search(self.db,"本地"))),2)
+        self.assertEqual(ui.overview(self.db,self.project,"first")["followups"],3)
+        self.assertEqual(len(ui.history(self.db,dict(followup=True,role="user"))["messages"]),2)
+        self.assertFalse(ui.history(self.db,dict(pending=True))["messages"])
+        self.assertEqual(len(ui.history(self.db,dict(query="记录"))["messages"]),2)
+
+    def test_gap_check_repair_and_pagination(self):
+        from codex_relay import cli, ui
+        self.accept(self.prepare()["code"])
+        self.chat("other","无关聊天")
+        with self.source.open("a") as f:
+            for i in range(24):
+                f.write(record("补充内容 "+str(i)))
+        initial = self.database.read_bytes()
+        result = cli.gaps(self.project,"first")
+        self.assertFalse(result["ok"])
+        self.assertEqual(self.database.read_bytes(),initial)
+        self.assertEqual(len(result["chats"]),2)
+        self.assertEqual(result["chats"][1]["missing_user_messages"],24)
+        self.assertNotIn("补充内容",str(result))
+        outcome = ui.dispatch(self.project,None,dict(action="repair",task="first"))
+        self.assertEqual(outcome["chats"][1]["added"],24)
+        self.assertEqual(outcome["chats"][0]["added"],1)
+        self.assertTrue(cli.gaps(self.project,"first")["ok"])
+        with self.dest.open("a") as f:
+            f.write(record("接管后继续"))
+        with self.source.open("a") as f:
+            f.write(record("新补充"))
+        cli.gaps(self.project,"first",repair=True)
+        self.assertFalse(any(c["added"] for c in cli.gaps(self.project,"first",repair=True)["chats"]))
+        self.assertEqual(drafts.stats(self.db)["pending"],2)
+        with patch.object(ui,"PAGE",1):
+            rows, cursor = [], None
+            for _ in range(32):
+                page = ui.history(self.db,dict(before=cursor))
+                rows.extend(page["messages"])
+                cursor = page["before"]
+                if cursor is None:
+                    break
+        self.assertEqual([r["row"] for r in rows],[-25,3,*range(-24,0),2,1])
+        self.assertFalse(any(r["pending"] for r in rows if r["followup"]))
+        self.assertFalse(list(cli.search(self.db,"无关聊天")))
+
+    def test_followups_require_active_chat_and_explicit_selection(self):
+        from codex_relay import cli, ui
+        self.accept(self.prepare()["code"])
+        with self.source.open("a") as f:
+            f.write(record("旧窗口补充甲")+record("旧窗口补充乙"))
+        cli.gaps(self.project,"first",repair=True)
+        number = next(cli.search(self.db,"补充甲"))["followup_id"]
+        with self.assertRaises(ValueError):
+            cli.include_followups(self.db,self.project,"first",[number])
+        with patch.dict(os.environ, CODEX_THREAD_ID="next"):
+            with self.assertRaises(ValueError):
+                cli.include_followups(self.db,self.project,"first",[number,9999])
+            self.assertEqual(ui.overview(self.db,self.project,"first")["followups"],2)
+            result = cli.include_followups(self.db,self.project,"first",[number])
+            self.assertEqual(result["queued"],1)
+            with self.assertRaises(ValueError):
+                cli.include_followups(self.db,self.project,"first",[number])
+        self.assertEqual(ui.overview(self.db,self.project,"first")["followups"],1)
+        self.assertEqual(len(list(cli.search(self.db,"旧窗口补充"))),2)
+        self.assertNotIn("followup",next(cli.search(self.db,"补充甲")))
+        self.assertIn("旧窗口补充甲", str(handoff.batch(self.db)[1]["messages"]))
+        self.assertNotIn("旧窗口补充乙", str(handoff.batch(self.db)[1]["messages"]))
+        self.assertEqual(handoff.current(self.db)[0]["value"], "采用本地缓存")
+
+    def test_gap_repair_skips_changed_prefix_and_incomplete_line(self):
+        from codex_relay import cli
+        self.accept(self.prepare()["code"])
+        saved = self.source.read_bytes()
+        self.source.write_bytes(saved.replace(b'input_text',b'output_text')+record("错误来源").encode())
+        first = cli.gaps(self.project,"first",repair=True)
+        self.assertEqual(first["chats"][1]["state"], "unavailable")
+        self.assertFalse(list(cli.search(self.db,"错误来源")))
+        self.source.write_bytes(saved+(record("完整行")+record("最后一行")[:-1]).encode())
+        second = cli.gaps(self.project,"first",repair=True)
+        self.assertEqual(second["chats"][1]["state"], "incomplete")
+        self.assertEqual(second["chats"][1]["added"],1)
+        with self.source.open("ab") as f:
+            f.write(b"\n")
+        self.assertEqual(cli.gaps(self.project,"first",repair=True)["chats"][1]["added"],1)
+        self.assertTrue(cli.gaps(self.project,"first")["ok"])
+
+    def test_capture_rechecks_binding_after_waiting(self):
+        self.accept(self.prepare()["code"])
+        with self.source.open("a") as f:
+            f.write(record("并发消息"))
+        with self.assertRaisesRegex(ValueError,"ownership changed"):
+            ingest(self.db,self.source,"first",root=self.project,binding=("first",True))
+        self.assertEqual(drafts.stats(self.db)["pending"],0)
+
     def test_assistant_tail_does_not_chase_itself(self):
         info = self.prepare()
         with self.source.open("a") as stream:

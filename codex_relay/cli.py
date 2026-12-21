@@ -2,6 +2,7 @@
 import argparse
 from contextlib import closing, nullcontext
 import hashlib
+import heapq
 import json
 import os
 import subprocess
@@ -44,6 +45,9 @@ def connect(path):
             session TEXT PRIMARY KEY, pos INTEGER, line INTEGER, digest TEXT);
         CREATE TABLE IF NOT EXISTS messages(
             session TEXT, line INTEGER, role TEXT, body TEXT, UNIQUE(session,line));
+        CREATE TABLE IF NOT EXISTS followups(
+            id INTEGER PRIMARY KEY, session TEXT, line INTEGER, role TEXT, body TEXT,
+            anchor INTEGER NOT NULL, included_as INTEGER, UNIQUE(session,line));
         CREATE VIRTUAL TABLE IF NOT EXISTS terms USING fts5(pairs, content='', detail=none);
     """)
     handoff.setup(db)
@@ -63,7 +67,7 @@ def index_message(db, row, role, body):
                (row, " ".join(set(grams(body)))))
 
 
-def _scan(db, path, expected_session=None, *, root=None, write=False, on_user=None, trace=False):
+def _scan(db, path, expected_session=None, *, root=None, write=False, on_user=None, trace=False, followup=False):
     """Share prefix checks and filtering between read-only gap checks and ingestion."""
     with open(path, "rb") as src:
         first = json.loads(src.readline())
@@ -92,6 +96,8 @@ def _scan(db, path, expected_session=None, *, root=None, write=False, on_user=No
                 digest.update(block)
             if digest.hexdigest() != expected:
                 raise ValueError("Transcript changed. Rebuild into a fresh database.")
+        if followup and write:
+            anchor = db.execute("SELECT coalesce(max(rowid),0) FROM messages").fetchone()[0]
         added = users = 0
         incomplete = False
         for raw in src:
@@ -123,8 +129,13 @@ def _scan(db, path, expected_session=None, *, root=None, write=False, on_user=No
             if not write:
                 continue
             body = siliconflow.redact(body)
-            row = db.execute("INSERT INTO messages VALUES(?,?,?,?)",
-                             (session, line, role, body)).lastrowid
+            if followup:
+                # Negative FTS IDs keep supplements searchable without advancing review.
+                row = -db.execute("INSERT INTO followups(session,line,role,body,anchor) VALUES(?,?,?,?,?)",
+                                  (session, line, role, body, anchor)).lastrowid
+            else:
+                row = db.execute("INSERT INTO messages VALUES(?,?,?,?)",
+                                 (session, line, role, body)).lastrowid
             index_message(db, row, role, body)
         if write:
             db.execute(f"INSERT OR REPLACE INTO {table} VALUES(?,?,?,?)",
@@ -132,11 +143,14 @@ def _scan(db, path, expected_session=None, *, root=None, write=False, on_user=No
         return added, users, incomplete
 
 
-def ingest(db, path, expected_session=None, *, root=None, require_complete=False):
+def ingest(db, path, expected_session=None, *, root=None, require_complete=False, binding=None):
     with db:
         db.execute("BEGIN IMMEDIATE")
-        added, _, incomplete = _scan(db, path, expected_session, root=root, write=True)
-    if expected_session and root and db.execute(
+        if binding and desktop.binding(root, expected_session) != binding:
+            raise ValueError("Conversation ownership changed during capture. Retry.")
+        followup = binding is not None and not binding[1]
+        added, _, incomplete = _scan(db, path, expected_session, root=root, write=True, followup=followup)
+    if not followup and expected_session and root and db.execute(
             "SELECT 1 FROM tracing WHERE session=?", (expected_session,)).fetchone():
         with db:
             db.execute("BEGIN IMMEDIATE")
@@ -152,7 +166,7 @@ def coverage(root):
         return dict(state="no_current_chat")
     try:
         session = storage.choose_task()
-        task = desktop.route(root, session)
+        task, active = desktop.binding(root, session)
         path = project.session_file(session)
         database = storage.database_path(root, task)
         reader = (closing(sqlite3.connect(database.as_uri()+"?mode=ro", uri=True))
@@ -167,10 +181,67 @@ def coverage(root):
             missing, users, partial = _scan(db, path, session, root=root)
         return dict(state="incomplete" if partial else "behind" if missing else "current",
                     missing=missing, missing_user_messages=users, pending_review=pending,
-                    partial_line=partial)
+                    partial_line=partial, **({} if active else {"mode": "followup"}))
     except (KeyError, TypeError, ValueError, AttributeError, OSError, sqlite3.Error) as error:
         # Never include raw transcript data in status output.
         return dict(state="unavailable", reason=type(error).__name__)
+
+
+def gaps(root, task, *, repair=False):
+    """Check only linked chats. Never trigger trace collection, model jobs or uploads."""
+    path = storage.database_path(root, task)
+    if not path.is_file():
+        raise ValueError("Task database not found")
+    linked = {}
+    registry = desktop.registry(root)
+    if registry.is_file():
+        with closing(sqlite3.connect(registry.as_uri()+"?mode=ro", uri=True)) as bindings:
+            linked = {sid: bool(active) for sid, active in bindings.execute(
+                "SELECT session,active FROM bindings WHERE task=? ORDER BY active DESC,session", (task,))}
+    if not linked:
+        if desktop.binding(root, task) != (task, True):
+            raise ValueError("This chat is linked to a different task.")
+        linked[task] = True
+    results = []
+    connection = connect(path) if repair else sqlite3.connect(path.as_uri()+"?mode=ro", uri=True)
+    with closing(connection) as db:
+        for sid, active in linked.items():
+            result = dict(session=sid, mode="main" if active else "followup")
+            try:
+                file = project.session_file(storage.task_name(sid))
+                with db:
+                    db.execute("BEGIN IMMEDIATE" if repair else "BEGIN")
+                    if desktop.binding(root, sid) != (task, active):
+                        raise ValueError("Conversation binding changed")
+                    count, users, partial = _scan(db, file, sid, root=root, write=repair, followup=not active)
+                state = "incomplete" if partial else "behind" if count and not repair else "current"
+                result.update(state=state, missing=0 if repair else count,
+                              missing_user_messages=0 if repair else users, partial_line=partial,
+                              added=count if repair else 0, added_users=users if repair else 0)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error) as error:
+                result.update(state="unavailable", reason=type(error).__name__)
+            results.append(result)
+    return dict(task=task, ok=all(r["state"] == "current" for r in results), chats=results)
+
+
+def include_followups(db, root, task, ids):
+    """Queue explicitly chosen source messages. Do not apply proposed memory."""
+    session = storage.choose_task()
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if desktop.route(root, session) != task:
+            raise ValueError("Use the active conversation to include follow-ups.")
+        for number in sorted(ids):
+            if not 0 < number < 2**63:
+                raise ValueError("Invalid follow-up ID")
+            item = db.execute("SELECT session,line,role,body FROM followups "
+                              "WHERE id=? AND included_as IS NULL", (number,)).fetchone()
+            if not item or desktop.binding(root, item[0]) != (task, False):
+                raise ValueError("Unknown or already included follow-up. Check the task and IDs.")
+            row = db.execute("INSERT INTO messages VALUES(?,?,?,?)", item).lastrowid
+            index_message(db, row, item[2], item[3])
+            db.execute("UPDATE followups SET included_as=? WHERE id=?", (row, number))
+    return dict(queued=len(ids), pending=drafts.stats(db)["pending"])
 
 
 def _excerpt(text, words):
@@ -201,31 +272,60 @@ def _matches(row, role, body, words):
                    selection_excerpt=_excerpt(selection, words))
 
 
-def message_rows(db, words, role=None, *, session=None, before=None, after=0, ranked=False):
+def message_rows(db, words, role=None, *, session=None, before=None, after=0, ranked=False,
+                 scope="all"):
+    """Merge two streams by insertion order without changing existing message IDs."""
     tokens = sorted({g for w in words for g in grams(w)})
-    sql = "SELECT m.rowid,session,line,role,body FROM messages m"
-    args = []
-    filters = []
-    if tokens:
-        sql += " JOIN terms t ON t.rowid=m.rowid"
-        filters.append("terms MATCH ?")
-        args.append(" AND ".join(tokens))
-    if role:
-        filters.append("role=?")
-        args.append(role)
-    if session:
-        filters.append("m.session=?")
-        args.append(session)
-    if before is not None:
-        filters.append("m.rowid<?")
-        args.append(before)
-    if after:
-        filters.append("m.rowid>?")
-        args.append(after)
-    if filters:
-        sql += " WHERE " + " AND ".join(filters)
-    sql += " ORDER BY " + ("rank, " if ranked and tokens else "") + "m.rowid DESC"
-    return db.execute(sql, args)
+    extra = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='followups'").fetchone()
+    boundary = None
+    if before is not None and before < 0:
+        boundary = db.execute("SELECT anchor FROM followups WHERE id=?", (-before,)).fetchone()
+        if not boundary:
+            raise ValueError("Unknown history cursor")
+
+    def stream(followup):
+        ref = "-m.id" if followup else "m.rowid"
+        anchor = "m.anchor" if followup else "m.rowid"
+        seq = "m.id" if followup else "0"
+        table = "followups" if followup else "messages"
+        score = "t.rank" if ranked and tokens else "0"
+        sql = f"SELECT {ref},session,line,role,body,{score},{anchor},{seq} FROM {table} m"
+        args, filters = [], []
+        if followup:
+            filters.append("m.included_as IS NULL")
+        if tokens:
+            sql += " JOIN terms t ON " + ("m.id=-t.rowid" if followup else "m.rowid=t.rowid")
+            filters.append("terms MATCH ?")
+            args.append(" AND ".join(tokens))
+        for column, value in (("role", role), ("session", session)):
+            if value:
+                filters.append(column+"=?")
+                args.append(value)
+        if before is not None:
+            if boundary and followup:
+                filters.append("m.id<?")
+                args.append(-before)
+            elif boundary:
+                filters.append("m.rowid<=?")
+                args.append(boundary[0])
+            else:
+                filters.append(anchor+"<?")
+                args.append(before)
+        if after:
+            filters.append("m.rowid>?")
+            args.append(after)
+        if filters:
+            sql += " WHERE " + " AND ".join(filters)
+        sql += " ORDER BY " + ("t.rank, " if ranked and tokens else "") + "m.rowid DESC"
+        return db.execute(sql, args)
+
+    streams = []
+    if scope != "followup":
+        streams.append(stream(False))
+    if extra and scope != "main" and not after:
+        streams.append(stream(True))
+    for row in heapq.merge(*streams, key=lambda r: (r[5], -r[6], -r[7])):
+        yield row[:5]
 
 
 def search(db, query, role=None, limit=10):
@@ -234,6 +334,8 @@ def search(db, query, role=None, limit=10):
         raise ValueError("Empty query")
     for row, session, line, source, body in message_rows(db, words, role, ranked=True):
         for match in _matches(row, source, body, words):
+            if row < 0:
+                match.update(followup=True, followup_id=-row)
             yield dict(session=session, line=line, role=source, **match)
             limit -= 1
             if limit <= 0:
@@ -331,6 +433,11 @@ def main():
     sub.add_parser("preview", help="Verify a full snapshot without taking over").add_argument("path", type=Path)
     sub.add_parser("resume", help="Bind current chat to a full snapshot").add_argument("path", type=Path)
     sub.add_parser("_capture", help="Internal Codex hook entry point")
+    gaps_parser = sub.add_parser("gaps", help="Check all chats linked to this task for missing text")
+    gaps_parser.add_argument("--repair", action="store_true",
+                             help="Index complete missing lines locally without running models")
+    include = sub.add_parser("include-followups", help="Queue selected old-chat messages for main review")
+    include.add_argument("ids", nargs="+", type=int, help="followup_id values from local search")
     sub.add_parser("sync", help="Index the current local chat without waiting for a hook")
     sub.add_parser("ingest").add_argument("file", type=Path)
     find = sub.add_parser("search")
@@ -383,6 +490,15 @@ def main():
             if args.stop and (args.task or args.port or args.no_open):
                 parser.error("Use relay ui --stop without task, port or launch options")
             ui.serve(root, args.task, args.port, not args.no_open, stop=args.stop)
+            return
+        if args.command == "include-followups" and (args.database or args.task):
+            parser.error("Include follow-ups only in the active chat")
+        if args.command == "gaps":
+            if args.database:
+                parser.error("Gap checks require a project task")
+            task = (storage.task_name(args.task) if args.task is not None
+                    else desktop.binding(root, storage.choose_task())[0])
+            print(json.dumps(gaps(root, task, repair=args.repair), indent=2))
             return
         if args.command == "setup":
             if args.task or args.database:
@@ -446,6 +562,7 @@ def main():
         auto_sync = (args.command in ("snapshot", "handoff", "transfer") and args.task is None
                      and args.database is None and project.settings(root).get("enabled"))
         thread = None
+        binding = None
         if args.command == "sync" or auto_sync:
             if args.database:
                 parser.error("Use ingest for a custom database")
@@ -457,7 +574,7 @@ def main():
                 parser.error("Current transcript is from a different project")
             if not auto_sync:
                 args.command = "ingest"
-    except (KeyError, ValueError, TypeError, OSError, AttributeError, sqlite3.Error) as error:
+    except (KeyError, ValueError, TypeError, OSError, AttributeError, sqlite3.Error, OverflowError) as error:
         parser.error(str(error))
     if args.database and (args.command in ("draft", "_worker", "snapshot", "embed", "auto-apply",
                                            "auto-embed", "_embed_worker")
@@ -479,10 +596,29 @@ def main():
         try:
             task = storage.choose_task(args.task if args.task is not None else thread,
                                        getattr(args, "file", None))
+            if thread and not auto_sync and args.task is not None:
+                target = desktop.binding(root, thread)
+                if not target[1]:
+                    if target[0] != task:
+                        raise ValueError("Cannot redirect a handed-off chat to another task")
+                    binding = target
             if args.task is None:
-                task = desktop.route(root, task)
+                if args.command == "search":
+                    task = desktop.binding(root, task)[0]
+                elif thread:
+                    binding = desktop.binding(root, thread)
+                    if auto_sync and not binding[1]:
+                        raise ValueError("Only the active chat can prepare a handoff")
+                    task = binding[0]
+                else:
+                    task = desktop.route(root, task)
             args.database = storage.database_path(root, task,
-                                                  create=args.command == "ingest" or auto_sync)
+                                                  create=(args.command == "ingest" or auto_sync)
+                                                  and (not binding or binding[1]))
+            if binding and not binding[1]:
+                if not args.database.is_file():
+                    raise ValueError("Missing original task database")
+                print("Handed-off chat: indexing local follow-ups only.", file=sys.stderr)
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
             parser.error(str(error))
         if args.command == "ingest":
@@ -499,10 +635,12 @@ def main():
     db = connect(args.database)
     try:
         if auto_sync:
-            added = ingest(db, args.file, thread, root=root, require_complete=True)
+            added = ingest(db, args.file, thread, root=root, require_complete=True, binding=binding)
             if added and args.command != "transfer":
                 print(f"Synced {added} messages. Review with relay pending before export.", file=sys.stderr)
-        if args.command == "backup":
+        if args.command == "include-followups":
+            print(json.dumps(include_followups(db, root, task, args.ids)))
+        elif args.command == "backup":
             print(json.dumps(portable.backup(db, args.path, portable.password(confirm=True))))
         elif args.command == "branch":
             if args.action == "start":
@@ -564,7 +702,7 @@ def main():
         elif args.command == "snapshot":
             print(desktop.snapshot(db, folder, args.only))
         elif args.command == "ingest":
-            print(ingest(db, args.file, thread, root=root if thread else None))
+            print(ingest(db, args.file, thread, root=root if thread else None, binding=binding))
         elif args.command == "embed":
             report = semantic.build(db, args.model, send=args.send, limit=args.limit, role=args.role)
             print(json.dumps(report, indent=2))

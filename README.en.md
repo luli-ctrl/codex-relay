@@ -18,6 +18,12 @@ Search confirmed memory and indexed chat messages, trace evidence, and navigate 
 
 The server listens only on 127.0.0.1. Keep the launch link private. Its temporary token is held in tab session storage and a private per-user temporary file for local reuse. Normal shutdown removes the file. Known credential patterns are masked, but screenshots may still contain private information.
 
+### Follow-ups after a handoff
+
+The previous chat continues capturing user and assistant text as local follow-ups. Both chats can search these records. They stay outside the main review stream, embeddings, tool tracing and encrypted exports. In the browser, open 原始对话 and filter by 交接后补充.
+
+Use `relay gaps` to check all conversations linked to the task. Run `relay gaps --repair` to index missing complete lines locally. Unverifiable sessions are reported separately. A repeated repair skips previously captured lines. Only the current owner can use `relay include-followups ID ...` to queue selected full messages for review. Check the source and followup_id before doing so. The selected messages become eligible for normal draft processing and backup.
+
 ## Everyday use
 
 - Ask the project Skill to hand off a long conversation to a new chat. To do it manually, run `relay transfer` in the source chat. Resolve pending batches first. Paste the returned prompt as the first message in a new chat in the same project. The destination runs `relay accept CODE`. The code expires in 30 minutes. Confirm takeover with `relay transfer --status`. Use `relay transfer --cancel` to revoke an unclaimed code.

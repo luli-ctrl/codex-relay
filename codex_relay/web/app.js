@@ -160,6 +160,8 @@ function render(target,options={}) {
   const count=view.memory.length, messages=view.chats.reduce((n,c)=>n+c.count,0);
   $('#head').replaceChildren(el('h1','','记忆库'),el('p','',
     view.chats.length+' 个聊天 · '+count+' 条已确认记忆 · '+view.pending+' 条消息待整理'));
+  if (view.followups) $('#head p').append(' · ',btn('link',()=>render('chat',{followup:true}),
+    view.followups+' 条交接后补充',icon('right',13)));
   const bar=$('#tabs');
   bar.replaceChildren();
   const counts={memory:count,chat:messages,review:view.state==='idle'?null:states[view.state]};
@@ -252,16 +254,48 @@ function memories({key}={}) {
 }
 function chatPage(opts) {
   const page=box('page'), list=box(''), search=field('搜索这份任务中的原文'), input=search.querySelector('input');
-  const form={session:opts.session||'',query:opts.query||'',role:'',pending:Boolean(opts.pending),focus:opts.focus};
+  const form={session:opts.session||'',query:opts.query||'',role:opts.role||'',pending:Boolean(opts.pending),followup:Boolean(opts.followup),focus:opts.focus};
   input.value=form.query;
   let seq=0, delay;
   const header=box('controls');
   const chats=select('聊天',[['','全部聊天'],...view.chats.map(c=>[c.id,chatLabel(c)])],form.session,v=>change('session',v));
-  const role=select('发言者',[['','全部角色'],['user','用户'],['assistant','Codex']],'',v=>change('role',v));
-  const pending=select('整理状态',[['','全部消息'],['yes','待整理']],form.pending?'yes':'',v=>change('pending',!!v));
+  const role=select('发言者',[['','全部角色'],['user','用户'],['assistant','Codex']],form.role,v=>change('role',v));
+  const pending=select('整理状态',[['','全部消息'],['yes','主线待整理'],['later','交接后补充']],
+    form.pending?'yes':form.followup?'later':'',v=>{
+      form.followup=v==='later';
+      change('pending',v==='yes');
+    });
   const context=box('line wrap');
   header.append(box('row wrap',search,chats,role,pending));
-  page.append(header,context,list);
+  const health=box('');
+  page.append(header,context,health,list);
+  const check=btn('link',()=>checkGaps(false),'检查采集缺口');
+  async function checkGaps(repair) {
+    if (repair && !window.confirm('补采本任务所有关联聊天中可验证的缺失原文？交接后补充仅供本地查阅。主线新增消息会进入待整理队列。')) return;
+    check.disabled=true;
+    const currentTask=task;
+    health.replaceChildren(small('正在核对本地会话…'));
+    try {
+      const result=await api(repair?'repair':'gaps');
+      if (!page.isConnected || currentTask!==task) return;
+      const panel=box('notice '+(result.ok?'good':'warn'));
+      let added=0;
+      for (const c of result.chats) {
+        added+=c.added||0;
+        const status=c.state==='unavailable'?'无法核验，请检查源文件和工程归属':
+          (c.missing?'缺少 '+c.missing+' 条，含 '+c.missing_user_messages+' 条用户消息':'完整消息已入库')+
+          (c.partial_line?'，末行仍在写入':'');
+        panel.append(el('p','',short(c.session)+(c.mode==='main'?' · 主线 · ':' · 已交接 · ')+status));
+      }
+      if (result.chats.some(c=>c.missing)) panel.append(btn('outline',()=>checkGaps(true),'补采缺失原文'));
+      health.replaceChildren(panel);
+      if (repair && added) {
+        await load(task,'chat',{...form});
+        toast('已补采 '+added+' 条原文'+(result.ok?'':'，仍有记录无法核验，请再次检查'));
+      }
+    } catch(e) { health.replaceChildren(failure(e)); }
+    finally { check.disabled=false; }
+  }
   content.append(page);
   function change(k,v) {
     form[k]=v;
@@ -276,6 +310,8 @@ function chatPage(opts) {
     const ticket=++seq;
     if (!before) list.replaceChildren();
     context.replaceChildren(small(form.focus?'引用所在聊天 · 前后各两条消息 · 时间倒序':'按采集顺序从新到旧排列'));
+    context.append(check);
+    if (form.followup) context.prepend(small('旧窗口交接后的补充仅作本地检索，不会自动写入主线记忆。'));
     if (opts.backKey) context.append(btn('link',()=>render('memory',{key:opts.backKey}),icon('left',14),'返回记忆'));
     if (form.focus) context.append(btn('link',()=>change('focus',null),'展开此聊天'));
     try {
@@ -285,7 +321,7 @@ function chatPage(opts) {
         const active=m.row===form.focus;
         const panel=box('panel',box('row wrap',el('strong','',m.unparsed?'未解析的批注':roles[m.role]||m.role),
           el('code','',short(m.session)),small('第 '+m.line+' 行'),active?span('badge','引用来源'):null,
-          m.pending?span('badge warn','待整理'):null));
+          m.followup?span('badge detail','交接后补充 #'+m.followup_id):m.pending?span('badge warn','待整理'):null));
         panel.title=m.session;
         for (const part of m.parts) {
           const text=excerpt(part,active?opts.quote:form.query.trim().split(/\s+/)[0]);

@@ -197,10 +197,16 @@ def capture(project, event, connect, ingest):
             return
         if not settings(project).get("enabled"):
             return
-        task = desktop.route(project, session)
-        with closing(connect(storage.database_path(project, task, create=True))) as db:
-            result["added"] = ingest(db, path, expected_session=session, root=project)
-            result["status"] = "indexed"
+        task, active = desktop.binding(project, session)
+        database = storage.database_path(project, task, create=active)
+        if not active and not database.is_file():
+            raise ValueError("Missing original task database")
+        with closing(connect(database)) as db:
+            result["added"] = ingest(db, path, expected_session=session, root=project,
+                                     binding=(task, active))
+            result["status"] = "indexed" if active else "followup"
+            if not active:
+                return
             if name == "Stop":
                 from . import autoembed
                 autoembed.launch(db, project, task, session)

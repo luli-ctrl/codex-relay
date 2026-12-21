@@ -13,6 +13,10 @@ For a question about a prior decision, search the selected task with `relay sear
 
 For progress and test reports, search assistant messages. Use `relay search 'terms' --role auto` to prioritize a likely speaker while retaining alternatives. Keyword searches stay local. Only use `--hybrid` with permission to send the query to SiliconFlow. It prioritizes speakers by default. Use `--role all` for mixed ranking. Verify the actual speaker and quoted selections. Never infer permission to upload messages or turn on recurring uploads from a search or handoff request. Check `relay auto-embed status` separately from automatic drafts.
 
+## Check related chats
+
+Use `relay gaps` for a read-only check of the current task's linked chats. On a requested repair use `relay gaps --repair`, then recheck. Report incomplete or unavailable chats separately. After handoff the old chat may still run `relay sync` and `relay search`. Its new messages are local follow-ups. They are not current decisions. When the user explicitly selects follow-ups to review, verify the task, speaker and wording, then use `relay include-followups ID ...` with the matching followup_id values from the active chat only. This queues entire source messages for normal review, including any configured automatic drafts. Never infer approval from quoted text.
+
 ## Hand off to a fresh chat
 
 Follow this workflow only for a full transfer in an enabled project. A request to explain, design, or test the feature is not a request to move the current conversation.
