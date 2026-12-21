@@ -14,3 +14,4 @@ dist/
 .codex/
 .env
 .env.*
+*.relaypack

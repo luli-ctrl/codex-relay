@@ -6,7 +6,8 @@ import json
 import os
 import subprocess
 import sys
-from . import __version__, desktop, drafts, storage, handoff, project, semantic, siliconflow
+from . import (__version__, autoembed, branches, desktop, diagnostics, drafts, handoff,
+               portable, project, semantic, siliconflow, storage, transfer)
 import sqlite3
 import unicodedata
 from pathlib import Path
@@ -47,10 +48,22 @@ def connect(path):
     """)
     handoff.setup(db)
     drafts.setup(db)
+    autoembed.setup(db)
+    branches.setup(db)
+    diagnostics.setup(db)
     return db
 
 
-def _scan(db, path, expected_session=None, *, root=None, write=False):
+def index_message(db, row, role, body):
+    parts = _user_parts(row, role, body)
+    if parts:
+        # Index decoded JSON text, including Unicode escaped by the client.
+        body = "\n".join(p.get(k, "") for p in parts for k in ("text", "selection"))
+    db.execute("INSERT INTO terms(rowid,pairs) VALUES(?,?)",
+               (row, " ".join(set(grams(body)))))
+
+
+def _scan(db, path, expected_session=None, *, root=None, write=False, on_user=None, trace=False):
     """Share prefix checks and filtering between read-only gap checks and ingestion."""
     with open(path, "rb") as src:
         first = json.loads(src.readline())
@@ -61,9 +74,10 @@ def _scan(db, path, expected_session=None, *, root=None, write=False):
             raise ValueError("Unexpected transcript session")
         if root is not None and not project.belongs_to(root, first["payload"]):
             raise ValueError("Current transcript is from a different project")
+        table = "trace_sources" if trace else "sources"
         state = None
         if db is not None:
-            state = db.execute("SELECT pos,line,digest FROM sources WHERE session=?", (session,)).fetchone()
+            state = db.execute(f"SELECT pos,line,digest FROM {table} WHERE session=?", (session,)).fetchone()
         src.seek(0)
         pos, line = 0, 0
         digest = hashlib.sha256()
@@ -91,6 +105,9 @@ def _scan(db, path, expected_session=None, *, root=None, write=False):
             if event["type"] != "response_item":
                 continue
             p = event["payload"]
+            if trace:
+                added += diagnostics.record(db, session, line, p)
+                continue
             role = p.get("role")
             if p.get("type") != "message" or role not in ("user", "assistant"):
                 continue
@@ -101,19 +118,16 @@ def _scan(db, path, expected_session=None, *, root=None, write=False):
                 continue
             added += 1
             users += role == "user"
+            if role == "user" and on_user is not None:
+                on_user(body)
             if not write:
                 continue
             body = siliconflow.redact(body)
             row = db.execute("INSERT INTO messages VALUES(?,?,?,?)",
                              (session, line, role, body)).lastrowid
-            parts = _user_parts(row, role, body)
-            if parts:
-                # Index decoded JSON text, including Unicode escaped by the client.
-                body = "\n".join(p.get(k, "") for p in parts for k in ("text", "selection"))
-            db.execute("INSERT INTO terms(rowid,pairs) VALUES(?,?)",
-                       (row, " ".join(set(grams(body)))))
+            index_message(db, row, role, body)
         if write:
-            db.execute("INSERT OR REPLACE INTO sources VALUES(?,?,?,?)",
+            db.execute(f"INSERT OR REPLACE INTO {table} VALUES(?,?,?,?)",
                        (session, pos, line, digest.hexdigest()))
         return added, users, incomplete
 
@@ -122,6 +136,11 @@ def ingest(db, path, expected_session=None, *, root=None, require_complete=False
     with db:
         db.execute("BEGIN IMMEDIATE")
         added, _, incomplete = _scan(db, path, expected_session, root=root, write=True)
+    if expected_session and root and db.execute(
+            "SELECT 1 FROM tracing WHERE session=?", (expected_session,)).fetchone():
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            _scan(db, path, expected_session, root=root, write=True, trace=True)
     if require_complete and incomplete:
         raise ValueError("Transcript ends with an incomplete line. Retry after it finishes writing.")
     return added
@@ -182,10 +201,7 @@ def _matches(row, role, body, words):
                    selection_excerpt=_excerpt(selection, words))
 
 
-def search(db, query, role=None, limit=10):
-    words = normalize(query).split()
-    if not words:
-        raise ValueError("Empty query")
+def message_rows(db, words, role=None, *, session=None, before=None, after=0, ranked=False):
     tokens = sorted({g for w in words for g in grams(w)})
     sql = "SELECT m.rowid,session,line,role,body FROM messages m"
     args = []
@@ -197,15 +213,48 @@ def search(db, query, role=None, limit=10):
     if role:
         filters.append("role=?")
         args.append(role)
+    if session:
+        filters.append("m.session=?")
+        args.append(session)
+    if before is not None:
+        filters.append("m.rowid<?")
+        args.append(before)
+    if after:
+        filters.append("m.rowid>?")
+        args.append(after)
     if filters:
         sql += " WHERE " + " AND ".join(filters)
-    sql += " ORDER BY " + ("rank, " if tokens else "") + "m.rowid DESC"
-    for row, session, line, source, body in db.execute(sql, args):
+    sql += " ORDER BY " + ("rank, " if ranked and tokens else "") + "m.rowid DESC"
+    return db.execute(sql, args)
+
+
+def search(db, query, role=None, limit=10):
+    words = normalize(query).split()
+    if not words:
+        raise ValueError("Empty query")
+    for row, session, line, source, body in message_rows(db, words, role, ranked=True):
         for match in _matches(row, source, body, words):
             yield dict(session=session, line=line, role=source, **match)
             limit -= 1
             if limit <= 0:
                 return
+
+
+def lookup(db, query, role=None, *, hybrid=False, model=siliconflow.DEFAULT_MODEL, limit=10):
+    auto = role == "auto" or (role is None and hybrid)
+    prefer = semantic.preferred_role(normalize(query)) if auto else None
+    scope = role if role in ("user", "assistant") else None
+    speakers = ("user", "assistant") if prefer else (scope,)
+    lexical = [hit for speaker in speakers
+               for hit in search(db, query, speaker, limit=3*limit if hybrid else limit)]
+    if hybrid:
+        hits, warning = semantic.hybrid(db, query, lexical, scope, model, limit, prefer=prefer)
+    else:
+        hits, warning = semantic.prioritize(lexical, prefer, limit), None
+    if prefer:
+        for hit in hits:
+            hit["preferred_role"] = prefer
+    return hits, warning
 
 
 def main():
@@ -215,6 +264,10 @@ def main():
     parser.add_argument("--task", help="Explicitly select an existing task or name a new one")
     parser.add_argument("--database", type=Path, help="Legacy custom database path")
     sub = parser.add_subparsers(dest="command", required=True)
+    viewer = sub.add_parser("ui", help="Open the project memory browser on localhost")
+    viewer.add_argument("--stop", action="store_true", help="Stop this project's memory browser")
+    viewer.add_argument("--no-open", action="store_true", help="Only print the private browser link")
+    viewer.add_argument("--port", type=int, default=0, help="Local port (default: auto)")
     management = {"init": "Enable project-local capture", "enable": "Restore local hooks",
                   "disable": "Stop local capture without removing history",
                   "status": "Show hook configuration and last local capture"}
@@ -223,15 +276,56 @@ def main():
         if name == "status":
             command_parser.add_argument("--check", action="store_true",
                                         help="Inspect live hook discovery and trust using Codex CLI")
+    sub.add_parser("setup", help="Initialize this project and install or upgrade its unmodified Skill")
     sub.add_parser("install-skill", help="Install the packaged skill in this project only")
     auto = sub.add_parser("auto", help="Configure automatic draft generation on Stop")
     auto.add_argument("mode", choices=["status", "on", "off"], nargs="?", default="status")
     auto.add_argument("--min-chars", type=int)
+    auto.add_argument("--on-change", action="store_true",
+                      help="Also trigger on locally detected decisions or corrections below threshold")
+    writes = sub.add_parser("auto-apply", help="Allow eligible future drafts to update this chat's memory")
+    writes.add_argument("mode", choices=["status", "on", "off"], nargs="?", default="status")
     draft = sub.add_parser("draft", help="Manage one pending review per task")
-    draft.add_argument("action", choices=["start", "show", "status", "apply", "discard"],
+    draft.add_argument("action", choices=["start", "show", "status", "apply", "discard", "audit"],
                        nargs="?", default="status")
     draft.add_argument("ticket", nargs="?")
     sub.add_parser("_worker").add_argument("ticket")
+    sub.add_parser("_embed_worker").add_argument("ticket")
+    index = sub.add_parser("auto-embed", help="Manage background SiliconFlow indexing for this chat")
+    index.add_argument("mode", choices=("status", "on", "off", "retry"), nargs="?", default="status")
+    index.add_argument("--send", action="store_true", help="Allow sending future messages on Stop")
+    index.add_argument("--role", choices=("user", "assistant", "all"))
+    index.add_argument("--model", choices=siliconflow.MODELS)
+    sub.add_parser("backup", help="Encrypt one task for migration").add_argument("path", type=Path)
+    restore = sub.add_parser("restore", help="Restore an encrypted backup as a new independent task")
+    restore.add_argument("path", type=Path)
+    restore.add_argument("--as", required=True, dest="destination")
+    branch = sub.add_parser("branch", help="Create and merge independent topic chats")
+    topic = branch.add_subparsers(dest="action", required=True)
+    topic.add_parser("info")
+    topic.add_parser("suggest").add_argument("query")
+    start = topic.add_parser("start")
+    start.add_argument("--only", nargs="+", required=True)
+    start.add_argument("--topic", help="Include a short discussion goal in the opening prompt")
+    topic.add_parser("join").add_argument("code")
+    topic.add_parser("lookup").add_argument("key")
+    merge = topic.add_parser("merge")
+    merge.add_argument("child")
+    merge.add_argument("--only", nargs="+")
+    merge.add_argument("--apply", metavar="REVISION")
+    merge.add_argument("--prefer-branch", action="store_true")
+    trace = sub.add_parser("trace", help="Optional local tool and attachment references")
+    trace.add_argument("action", choices=["index","on","off","status","search","clear"])
+    trace.add_argument("query", nargs="?")
+    sub.add_parser("doctor", help="Check capture coverage, index, citations and recorded Git state")
+    sub.add_parser("checkpoint").add_argument("--repo", type=Path, default=Path.cwd())
+    move = sub.add_parser("transfer", help="Prepare a single-use desktop handoff from this chat")
+    mode = move.add_mutually_exclusive_group()
+    mode.add_argument("--start-review", action="store_true",
+                      help="Allow one pending batch to be sent to Codex for a proposal")
+    mode.add_argument("--status", action="store_true", help="Check transfer state without syncing")
+    mode.add_argument("--cancel", action="store_true", help="Revoke this chat's pending handoff")
+    sub.add_parser("accept", help="Claim a transfer in a fresh chat").add_argument("code")
     snapshot = sub.add_parser("snapshot", help="Save a verified handoff or topic and print its path")
     snapshot.add_argument("--only", nargs="+")
     sub.add_parser("preview", help="Verify a full snapshot without taking over").add_argument("path", type=Path)
@@ -241,7 +335,9 @@ def main():
     sub.add_parser("ingest").add_argument("file", type=Path)
     find = sub.add_parser("search")
     find.add_argument("query")
-    find.add_argument("--role", choices=("user", "assistant"))
+    find.add_argument("--role", choices=("user", "assistant", "auto", "all"),
+                      help="Filter by speaker, prioritize by question (auto, hybrid default), "
+                           "or mix both (all, keyword default)")
     find.add_argument("--hybrid", action="store_true",
                       help="Send the query to SiliconFlow and combine local vector and keyword hits")
     embed = sub.add_parser("embed", help="Preview task passages for SiliconFlow indexing")
@@ -278,15 +374,59 @@ def main():
         print("{}")
         return
     try:
-        root = (args.project or (Path.cwd() if args.command == "init"
+        root = (args.project or (Path.cwd() if args.command in ("init", "setup")
                                  else project.locate(Path.cwd()))).resolve(strict=True)
+        if args.command == "ui":
+            from . import ui
+            if args.database or not 0 <= args.port <= 65535:
+                parser.error("Use project storage and a port in 0..65535")
+            if args.stop and (args.task or args.port or args.no_open):
+                parser.error("Use relay ui --stop without task, port or launch options")
+            ui.serve(root, args.task, args.port, not args.no_open, stop=args.stop)
+            return
+        if args.command == "setup":
+            if args.task or args.database:
+                parser.error("Use only --project for setup")
+            skill = desktop.install_skill(root, upgrade=True)
+            print(json.dumps(dict(project.configure(root, "init"), skill=str(skill)), indent=2))
+            return
+        if args.command == "restore":
+            if args.task is not None or args.database is not None:
+                parser.error("Use restore ARCHIVE --as NEW_TASK")
+            print(json.dumps(portable.restore(root, args.path, args.destination, portable.password(),
+                                              connect, index_message)))
+            return
+        if args.command in ("branch", "trace", "checkpoint", "doctor", "backup") and args.database:
+            parser.error("This command needs a project task")
+        if args.command == "branch" and args.action == "join":
+            if args.task is not None:
+                parser.error("Join a branch from the fresh chat only")
+            print(json.dumps(branches.join(root, args.code, connect, _scan, ingest), ensure_ascii=False))
+            return
+        if args.command == "trace" and args.task is not None and args.action != "search":
+            parser.error("Manage traces from the current chat only")
+        if args.command in ("transfer", "accept"):
+            if args.task is not None or args.database is not None:
+                parser.error("Transfers require the current project conversation")
+            if args.command == "accept":
+                print(json.dumps(transfer.accept(root, args.code, connect, _scan, ingest),
+                                 ensure_ascii=False, indent=2))
+                return
+            if args.status:
+                print(json.dumps(transfer.status(root)))
+                return
+            if args.cancel:
+                print(json.dumps(transfer.cancel(root)))
+                return
+            if not project.settings(root).get("enabled"):
+                parser.error("Enable project capture before transferring this conversation")
         if args.command in ("install-skill", "auto", "preview", "resume"):
             if args.task or args.database:
                 parser.error("Use only --project with this command")
             if args.command == "install-skill":
                 print(desktop.install_skill(root))
             elif args.command == "auto":
-                print(json.dumps(drafts.policy(root, args.mode, args.min_chars)))
+                print(json.dumps(drafts.policy(root, args.mode, args.min_chars, args.on_change)))
             elif args.command == "preview":
                 print(json.dumps(desktop.preview(root, args.path), ensure_ascii=False))
             else:
@@ -303,7 +443,7 @@ def main():
             report["auto_review"] = bool(report["enabled"] and project.settings(root).get("auto_review"))
             print(json.dumps(report, indent=2, ensure_ascii=False))
             return
-        auto_sync = (args.command in ("snapshot", "handoff") and args.task is None
+        auto_sync = (args.command in ("snapshot", "handoff", "transfer") and args.task is None
                      and args.database is None and project.settings(root).get("enabled"))
         thread = None
         if args.command == "sync" or auto_sync:
@@ -319,9 +459,19 @@ def main():
                 args.command = "ingest"
     except (KeyError, ValueError, TypeError, OSError, AttributeError, sqlite3.Error) as error:
         parser.error(str(error))
-    if args.database and (args.command in ("draft", "_worker", "snapshot", "embed")
+    if args.database and (args.command in ("draft", "_worker", "snapshot", "embed", "auto-apply",
+                                           "auto-embed", "_embed_worker")
                           or getattr(args, "hybrid", False)):
         parser.error("This command needs a project task database")
+    if args.command == "auto-apply" and args.mode == "on" and args.task is not None:
+        parser.error("Turn on automatic memory updates from the current chat only")
+    if args.command == "auto-embed":
+        if args.task is not None and args.mode in ("on", "retry"):
+            parser.error("Enable or retry automatic embedding from the current chat only")
+        if args.mode == "on" and not (args.send and args.role):
+            parser.error("Choose --role user|assistant|all and confirm with --send")
+        if args.mode != "on" and (args.send or args.role or args.model):
+            parser.error("Use --send, --role and --model only with auto-embed on")
     if args.database is not None:
         if args.task is not None or args.project is not None:
             parser.error("Do not combine --database with --task or --project")
@@ -350,18 +500,66 @@ def main():
     try:
         if auto_sync:
             added = ingest(db, args.file, thread, root=root, require_complete=True)
-            if added:
+            if added and args.command != "transfer":
                 print(f"Synced {added} messages. Review with relay pending before export.", file=sys.stderr)
-        if args.command == "_worker":
-            drafts.run(db, root, args.ticket)
+        if args.command == "backup":
+            print(json.dumps(portable.backup(db, args.path, portable.password(confirm=True))))
+        elif args.command == "branch":
+            if args.action == "start":
+                report = branches.start(db, root, task, args.only, args.topic)
+            elif args.action == "suggest":
+                report = branches.suggest(db, args.query)
+            elif args.action == "lookup":
+                report = branches.lookup(db, root, args.key)
+            elif args.action == "info":
+                report = branches.info(db, root, task)
+            else:
+                if args.apply and desktop.route(root, storage.choose_task()) != task:
+                    parser.error("Apply a merge from the active parent conversation")
+                report = branches.merge(db, root, task, args.child, args.only, args.apply,
+                                        args.prefer_branch, scan=_scan)
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        elif args.command == "trace":
+            print(json.dumps(diagnostics.trace(db, storage.choose_task(args.task), args.action,
+                                               args.query, root, _scan), ensure_ascii=False, indent=2))
+        elif args.command == "doctor":
+            print(json.dumps(diagnostics.doctor(db, root, None if args.task else coverage(root)), indent=2))
+        elif args.command == "checkpoint":
+            print(json.dumps(diagnostics.checkpoint(db, root, args.repo), ensure_ascii=False, indent=2))
+        elif args.command == "transfer":
+            report = transfer.prepare(db, root, task, thread, start_review=args.start_review)
+            print(json.dumps(dict(report, task=task, synced=added), ensure_ascii=False, indent=2))
+        elif args.command == "_worker":
+            drafts.run(db, root, args.ticket, task=task)
+        elif args.command == "auto-apply":
+            session = storage.choose_task() if args.task is None else None
+            print(json.dumps(drafts.apply_policy(db, root, task, session, args.mode, coverage)))
+        elif args.command == "_embed_worker":
+            autoembed.run(db, root, task, args.ticket)
+        elif args.command == "auto-embed":
+            session = storage.choose_task() if args.task is None else None
+            if args.mode == "on":
+                autoembed.enable(db, root, session, args.role,
+                                 args.model or siliconflow.DEFAULT_MODEL, coverage)
+            elif args.mode == "off":
+                autoembed.disable(db)
+            elif args.mode == "retry":
+                autoembed.retry(db, root, task, session)
+            print(json.dumps(autoembed.status(db, root, task, session), indent=2))
         elif args.command == "draft":
             if args.action == "start":
                 drafts.launch(db, root, task)
             if args.action in ("apply", "discard"):
                 drafts.resolve(db, args.ticket, args.action == "apply")
-            info = drafts.inspect(db) if args.action == "show" else drafts.stats(db)
+            if args.action == "audit":
+                info = drafts.audit(db)
+            elif args.action == "show":
+                info = drafts.inspect(db)
+            else:
+                info = drafts.stats(db)
             if args.action == "status" and args.task is None:
                 info["current_chat"] = coverage(root)
+                info["auto_apply"] = drafts.apply_policy(db, root, task, os.getenv("CODEX_THREAD_ID"))
             print(json.dumps(dict(info, task=task), indent=2, ensure_ascii=False))
         elif args.command == "snapshot":
             print(desktop.snapshot(db, folder, args.only))
@@ -371,11 +569,9 @@ def main():
             report = semantic.build(db, args.model, send=args.send, limit=args.limit, role=args.role)
             print(json.dumps(report, indent=2))
         elif args.command == "search":
-            hits = search(db, args.query, args.role, limit=30 if args.hybrid else 10)
-            if args.hybrid:
-                hits, warning = semantic.hybrid(db, args.query, list(hits), args.role, args.model)
-                if warning:
-                    print(warning, file=sys.stderr)
+            hits, warning = lookup(db, args.query, args.role, hybrid=args.hybrid, model=args.model)
+            if warning:
+                print(warning, file=sys.stderr)
             for hit in hits:
                 print(json.dumps(hit, ensure_ascii=False))
         elif args.command == "pending":

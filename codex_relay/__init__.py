@@ -1,2 +1,2 @@
 """Local, project-scoped conversation handoff for Codex."""
-__version__ = "0.5.0a2"
+__version__ = "1.0.0rc5"

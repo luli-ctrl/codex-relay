@@ -46,6 +46,34 @@ class Lifecycle(unittest.TestCase):
         self.cli("init")
         self.command = json.loads(self.hooks.read_text())["hooks"]["Stop"][0]["hooks"][0]["command"]
 
+    def test_auto_embed_requires_explicit_scope_and_stops_on_missing_key(self):
+        self.env.pop("SILICONFLOW_API_KEY", None)
+        self.enable()
+        self.run_event()
+        self.assertFalse(json.loads(self.cli("auto-embed"))["enabled"])
+        self.cli("auto-embed", "on", "--role", "user", success=False)
+        self.cli("auto-embed", "on", "--send", success=False)
+        self.cli("--task", "demo", "auto-embed", "on", "--role", "all", "--send", success=False)
+        self.cli("--database", "x", "auto-embed", "status", success=False)
+        result = json.loads(self.cli("auto-embed", "on", "--role", "user", "--send"))
+        self.assertTrue(result["enabled"])
+        self.assertEqual(result["pending_messages"], 0)
+        with self.transcript.open("a") as stream:
+            stream.write(record("新需求"))
+        self.run_event(hook_event_name="UserPromptSubmit")
+        self.assertEqual(json.loads(self.cli("auto-embed"))["state"], "idle")
+        self.run_event()
+        for _ in range(20):
+            status = json.loads(self.cli("auto-embed"))
+            if status["state"] == "failed":
+                break
+            time.sleep(0.05)
+        self.assertEqual(status["error"], "MissingKey")
+        self.assertEqual(status["pending_messages"], 1)
+        self.assertEqual(json.loads(self.cli("auto-embed", "retry"))["state"], "idle")
+        self.assertFalse(json.loads(self.cli("auto-embed", "off"))["enabled"])
+        self.assertIn("新需求", self.cli("search", "需求", "--role", "auto"))
+
     def test_merge_and_disable(self):
         custom = {"hooks": [{"type":"command", "command":"echo test"}]}
         original = dict(description="keep me", hooks=dict(Stop=[custom], SessionStart=[custom]))
@@ -239,6 +267,110 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(result["uncited_preview"], {"1": "用户需求"})
         self.assertEqual(result["reviewed"], 0)
         self.cli("auto", "off")
+
+    @unittest.skipIf(os.name == "nt", "POSIX executable fixture")
+    def test_auto_apply_stop_to_handoff(self):
+        self.enable()
+        fake = self.root/"codex"
+        fake.write_text("""#!/usr/bin/env python3
+import sys, pathlib, json
+payload = json.loads(sys.stdin.read().split("数据如下：\\n", 1)[1])
+msg = payload["messages"][0]
+action = "UPDATE" if payload["current"] else "ADD"
+op = dict(action=action, key="storage", source=msg["id"], kind="decision",
+          quote=msg["text"], value=msg["text"])
+pathlib.Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps(dict(operations=[op])))
+""")
+        fake.chmod(0o700)
+        self.env["PATH"] = os.pathsep.join([str(self.root), self.env["PATH"]])
+        self.transcript.write_text(self.transcript.read_text().splitlines()[0]+"\n")
+        self.cli("sync")
+        self.cli("auto-apply", "on", success=False)
+        self.cli("auto", "on", "--on-change")
+        self.cli("--task", "demo", "auto-apply", "on", success=False)
+        self.assertTrue(json.loads(self.cli("auto-apply", "on"))["enabled"])
+        for n, text in enumerate(("存储方案采用文件", "存储方案改用数据库", "可以"), 1):
+            with self.transcript.open("a") as f:
+                f.write(record(text))
+            self.run_event(hook_event_name="UserPromptSubmit")
+            self.assertTrue(json.loads(self.cli("draft", "audit"))["trigger"])
+            self.run_event()
+            deadline = time.monotonic()+8
+            while True:
+                info = json.loads(self.cli("draft", "show"))
+                if info["state"] != "running" or time.monotonic() > deadline:
+                    break
+                time.sleep(.05)
+            if n < 3:
+                self.assertEqual(info["reviewed"], n, info)
+                self.assertEqual(json.loads(self.cli("list"))[0]["value"], text)
+                self.assertIn(text, self.cli("handoff"))
+        self.assertEqual(info["state"], "ready")
+        self.assertIn("confirmation", info["review"]["changes"][0]["issues"])
+        self.assertEqual(json.loads(self.cli("auto-apply"))["applied_batches"], 2)
+        self.assertEqual(json.loads(self.cli("list"))[0]["value"], "存储方案改用数据库")
+        self.cli("snapshot", success=False)
+        self.assertFalse(json.loads(self.cli("auto-apply", "off"))["enabled"])
+
+    def test_cli_desktop_handoff(self):
+        self.reviewed()
+        self.assertEqual(json.loads(self.cli("transfer", "--status"))["state"], "idle")
+        self.cli("--task", "demo", "transfer", success=False)
+        self.cli("--database", "x", "transfer", success=False)
+        result = json.loads(self.cli("transfer"))
+        self.assertEqual(result["state"], "ready")
+        self.assertEqual(json.loads(self.cli("transfer", "--status"))["state"], "issued")
+        self.assertTrue(json.loads(self.cli("transfer", "--cancel"))["revoked"])
+        result = json.loads(self.cli("transfer"))
+        self.env["CODEX_THREAD_ID"] = "dest"
+        path = self.transcript.with_name("rollout-new-dest.jsonl")
+        meta = dict(type="session_meta", payload=dict(id="dest", cwd=str(self.cwd)))
+        path.write_text(json.dumps(meta)+"\n"+record(result["prompt"]))
+        self.run_event(session_id="dest", transcript_path=str(path), hook_event_name="UserPromptSubmit")
+        with self.transcript.open("a") as stream:
+            stream.write(record("请在新聊天继续", "assistant"))
+        accepted = json.loads(self.cli("accept", result["code"]))
+        self.assertEqual(accepted["state"], "accepted")
+        self.assertIn("用户需求", accepted["handoff"])
+        self.assertEqual(accepted["pending_after_snapshot"], 1)
+        self.assertEqual(json.loads(self.cli("transfer", "--status"))["state"], "active")
+        self.assertIn("用户需求", self.cli("search", "需求"))
+        self.env["CODEX_THREAD_ID"] = "demo"
+        self.assertEqual(json.loads(self.cli("transfer", "--status"))["state"], "handed_off")
+        self.cli("transfer", success=False)
+
+    @unittest.skipIf(os.name == "nt", "POSIX executable fixture")
+    def test_transfer_review_to_ready(self):
+        self.enable()
+        fake = self.root/"codex"
+        fake.write_text("""#!/usr/bin/env python3
+import sys, pathlib, json
+op = dict(action="ADD", key="goal", source="1", kind="goal",
+          quote="用户需求", value="用户需求")
+out = pathlib.Path(sys.argv[sys.argv.index("-o")+1])
+out.write_text(json.dumps(dict(operations=[op])))
+""")
+        fake.chmod(0o700)
+        self.env["PATH"] = os.pathsep.join([str(self.root), self.env["PATH"]])
+        first = json.loads(self.cli("transfer"))
+        self.assertEqual(first["action"], "review")
+        self.assertEqual(first["synced"], 1)
+        self.assertNotIn("code", first)
+        status = json.loads(self.cli("transfer", "--start-review"))
+        deadline = time.monotonic() + 8
+        while status["action"] == "wait" and time.monotonic() < deadline:
+            time.sleep(.05)
+            status = json.loads(self.cli("transfer"))
+        self.assertEqual(status["action"], "inspect")
+        self.assertEqual(json.loads(self.cli("list")), [])
+        with self.transcript.open("a") as stream:
+            stream.write(record("准备交接", "assistant"))
+        self.cli("draft", "apply", status["draft"]["ticket"])
+        ready = json.loads(self.cli("transfer"))
+        self.assertEqual(ready["state"], "ready")
+        self.assertEqual(ready["pending_assistant"], 1)
+        self.assertEqual(ready["cutoff"], first["cutoff"])
+        self.assertEqual(json.loads(self.cli("transfer"))["code"], ready["code"])
 
     def test_sync_without_hooks(self):
         self.assertEqual(self.cli("sync").strip(), "1")

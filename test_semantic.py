@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from codex_relay import semantic, siliconflow as sf
-from codex_relay.cli import connect, ingest, search
+from codex_relay.cli import connect, ingest, lookup, search
 from test_relay import record
 
 
@@ -33,6 +33,49 @@ class Semantic(unittest.TestCase):
         with self.path.open("a") as stream:
             stream.write(record(body, role))
         ingest(self.db, self.path)
+
+    def test_auto_role_prioritizes_without_losing_other_speaker(self):
+        self.add("我当初要求退款")
+        for i in range(35):
+            self.add(f"退款测试结果 {i}", "assistant")
+        with patch.object(sf, "encode", side_effect=fake) as encoder:
+            semantic.build(self.db, send=True)
+            encoder.reset_mock()
+            hits, _ = lookup(self.db, "用户要求退货", hybrid=True)
+            encoder.assert_called_once()
+            self.assertEqual(hits[0]["role"], "user")
+            self.assertEqual(hits[1]["role"], "assistant")
+            self.assertEqual(hits[0]["preferred_role"], "user")
+            hits, _ = lookup(self.db, "退款测试结果", hybrid=True)
+            self.assertEqual(hits[0]["preferred_role"], "assistant")
+            self.assertIn("user", [h["role"] for h in hits])
+            for role in ("user", "assistant"):
+                hits, _ = lookup(self.db, "用户要求退货", role, hybrid=True)
+                self.assertTrue(hits and all(h["role"] == role for h in hits))
+                self.assertNotIn("preferred_role", hits[0])
+            hits, _ = lookup(self.db, "用户要求退货", "all", hybrid=True)
+            self.assertNotIn("preferred_role", hits[0])
+            hits, _ = lookup(self.db, "退货", hybrid=True)
+            self.assertNotIn("preferred_role", hits[0])
+
+    def test_auto_role_local_and_fallback(self):
+        self.add("需求")
+        for i in range(15):
+            self.add(f"需求讨论 {i}", "assistant")
+        with patch.object(sf, "encode") as encoder:
+            self.assertEqual(lookup(self.db, "需求")[0][0]["role"], "assistant")
+            hits, warning = lookup(self.db, "需求", "auto")
+            self.assertEqual(hits[0]["role"], "user")
+            self.assertIsNone(warning)
+            self.assertEqual(lookup(self.db, "需求", hybrid=True)[0], hits)
+            encoder.assert_not_called()
+        with patch.object(sf, "encode", side_effect=fake):
+            semantic.build(self.db, send=True)
+        with patch.object(sf, "encode", side_effect=sf.EmbeddingError("offline")):
+            self.assertEqual(lookup(self.db, "需求", hybrid=True)[0], hits)
+        self.assertEqual(semantic.preferred_role("What did I approve?"), "user")
+        self.assertEqual(semantic.preferred_role("how many tests passed?"), "assistant")
+        self.assertEqual(semantic.preferred_role("用户要求加哪些测试？"), "user")
 
     def test_local_default_and_empty_index(self):
         self.add("撤销订单")

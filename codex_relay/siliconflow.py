@@ -25,6 +25,10 @@ class EmbeddingError(RuntimeError):
     pass
 
 
+class MissingKey(EmbeddingError):
+    pass
+
+
 def unit(values):
     if (not isinstance(values, list) or len(values) != DIM or
             any(type(v) not in (int, float) for v in values)):
@@ -43,7 +47,7 @@ def encode(texts, model=DEFAULT_MODEL, *, query=False):
         raise EmbeddingError("Invalid model or batch size.")
     key = os.environ.get("SILICONFLOW_API_KEY", "").strip()
     if not key:
-        raise EmbeddingError("Set SILICONFLOW_API_KEY for this process.")
+        raise MissingKey("Set SILICONFLOW_API_KEY for this process.")
     prefix = INSTRUCTION if query and model.startswith("Qwen/") else ""
     inputs = [prefix + redact(t).replace(key, "[REDACTED]") for t in texts]
     payload = dict(model=model, input=inputs, encoding_format="float")

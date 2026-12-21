@@ -49,6 +49,16 @@ class TestHandoff(unittest.TestCase):
         self.submit(change("4", "撤回要求", "", action="DELETE"))
         self.assertEqual(h.current(self.db), [])
 
+    def test_existing_add_and_missing_delete_remain_blocked(self):
+        self.submit(change("1", "本地缓存", "本地缓存"))
+        self.add("撤回要求")
+        with self.assertRaisesRegex(ValueError, "ADD store: key already exists"):
+            self.submit(change("2", "撤回要求", "撤回要求"))
+        with self.assertRaisesRegex(ValueError, "DELETE store.other: key missing"):
+            self.submit(change("2", "撤回要求", "", key="store.other", action="DELETE"))
+        self.assertEqual(h.current(self.db)[0]["value"], "本地缓存")
+        self.assertEqual(h.batch(self.db)[1]["after"], 1)
+
     def test_selection_is_not_user_evidence(self):
         notes = [{"text":"使用本地模型", "annotation":"价格呢？"},
                  {"text":"独立提取", "annotation":"我同意"}]

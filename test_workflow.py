@@ -78,6 +78,29 @@ class Workflow(unittest.TestCase):
         drafts.resolve(self.db, ticket, False)
         self.assertEqual(drafts.stats(self.db)["reviewed"], 0)
 
+    def test_missing_update_explained_without_changing_or_applying_draft(self):
+        key = "progress.release-candidate"
+        op = dict(demo(None)[0], key=key, action="UPDATE", kind="progress")
+        ticket = drafts.reserve(self.db)
+        drafts.run(self.db, self.root, ticket, lambda data: [demo(data)[0], op])
+        self.assertNotIn(key, str(drafts.stats(self.db)))
+        info = drafts.inspect(self.db)
+        self.assertEqual(info["state"], "invalid")
+        self.assertIn("UPDATE " + key, info["validation_error"])
+        self.assertIn("ADD", info["validation_error"])
+        plan = info["proposal"]
+        self.assertEqual(plan["operations"][1], op)
+        with self.assertRaises(ValueError):
+            drafts.resolve(self.db, ticket, True)
+        with self.assertRaisesRegex(ValueError, "key missing"):
+            handoff.apply(self.db, plan)
+        self.assertEqual(handoff.current(self.db), [])
+        self.assertEqual(drafts.stats(self.db)["reviewed"], 0)
+        drafts.resolve(self.db, ticket, False)
+        plan["operations"][1]["action"] = "ADD"
+        handoff.apply(self.db, plan)
+        self.assertEqual({m["key"] for m in handoff.current(self.db)}, {"storage", key})
+
     def test_opt_in_threshold_disable(self):
         project.configure(self.root, "init")
         with patch("subprocess.Popen") as popen:

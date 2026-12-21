@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>记忆库 · Codex Relay</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <aside id="sidebar">
+    <div class="brand">
+      <svg width="33" height="33" viewBox="0 0 34 34" aria-hidden="true">
+        <rect width="34" height="34" rx="10" fill="#6055db"/>
+        <path d="M8 18v-5a5 5 0 0 1 5-5h8l-3-3m3 3-3 3M26 16v5a5 5 0 0 1-5 5h-8l3 3m-3-3 3-3M12 17h10" fill="none" stroke="white" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      Codex Relay
+    </div>
+    <div id="project"></div>
+    <label class="field" id="tasksearch"><input id="filter" type="search" placeholder="查找任务" aria-label="查找任务"></label>
+    <div class="caption" id="tasklabel"></div>
+    <div id="tasks"></div>
+    <footer><span class="live"></span>仅本机访问 <span id="version"></span></footer>
+  </aside>
+  <button id="shade" aria-label="关闭侧栏"></button>
+  <main>
+    <header><button id="menu" aria-label="切换任务"></button><div id="crumb"></div><button id="refresh">刷新</button><button id="stop" disabled>关闭服务</button></header>
+    <div id="head"></div>
+    <nav id="tabs" aria-label="任务视图"></nav>
+    <section id="content" aria-live="polite"></section>
+  </main>
+  <dialog id="confirm"><h2></h2><p></p><div class="actions"><button id="cancel">取消</button><button id="ok"></button></div></dialog>
+  <div id="toast" role="status"></div>
+</body>
+</html>

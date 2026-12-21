@@ -48,12 +48,27 @@ def save(path, data):
         tmp.unlink(missing_ok=True)
 
 
-def hook_command(project):
+def _entrypoint(project):
     script = Path(sys.argv[0]).absolute()
     argv = [str(script)]
     if script.suffix == ".py":
         argv.insert(0, sys.executable)
-    argv += ["--project", str(project), "_capture"]
+    return argv + ["--project", str(project)]
+
+
+def spawn_worker(root, task, command, ticket):
+    argv = _entrypoint(root) + ["--task", task, command, ticket]
+    env = dict(os.environ, RELAY_WORKER="1")
+    env.pop("CODEX_THREAD_ID", None)
+    env.pop("RELAY_BACKUP_PASSWORD", None)
+    if command != "_embed_worker":
+        env.pop("SILICONFLOW_API_KEY", None)
+    subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True, cwd=root, env=env)
+
+
+def hook_command(project):
+    argv = _entrypoint(project) + ["_capture"]
     return subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv)
 
 
@@ -113,7 +128,11 @@ def configure(project, action):
     # Fail closed on a partial update. A cached hook also checks this flag on every run.
     new = dict(cfg, format=1, enabled=enabled, command=command if enabled else old)
     if not enabled:
+        # Never resume automatic uploads across an interval with capture disabled.
+        new["review_epoch"] = cfg.get("review_epoch", 0) + 1
+        new["embed_epoch"] = cfg.get("embed_epoch", 0) + 1
         save(root/"config.json", new)
+        desktop.revoke_transfers(project)
     if json.dumps(doc) != before:
         save(hook_file, doc)
     if enabled and cfg != new:
@@ -182,6 +201,9 @@ def capture(project, event, connect, ingest):
         with closing(connect(storage.database_path(project, task, create=True))) as db:
             result["added"] = ingest(db, path, expected_session=session, root=project)
             result["status"] = "indexed"
+            if name == "Stop":
+                from . import autoembed
+                autoembed.launch(db, project, task, session)
             if name == "Stop" and cfg.get("auto_review"):
                 from . import drafts
                 drafts.launch(db, project, task, automatic=True)

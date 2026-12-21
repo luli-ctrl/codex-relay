@@ -1,0 +1,10 @@
+include README.md README.en.md CHANGELOG.md install.py relay.py bench.py bench_embeddings.py test_*.py
+include scripts/check_dist.py
+recursive-include codex_relay/skills *.md *.yaml
+include codex_relay/web/index.html codex_relay/web/app.js codex_relay/web/style.css
+global-exclude *.sqlite* *.db *.jsonl *.relaypack *.pyc .DS_Store
+prune .codex-relay
+prune .codex
+prune .agents
+prune build
+prune dist
