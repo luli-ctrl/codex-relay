@@ -194,10 +194,12 @@ def merge(db, root, task, child, keys=None, apply=None, prefer_branch=False, *, 
                 conflicts.append(key)
             changes.append(dict(key=key, base=old, current=before, proposed=item))
         status = [drafts.stats(conn) for conn in (db, source)]
-        digest = _digest([_identity(db), _identity(source), changes, status, sorted(items)])
+        locked = sorted(handoff.locked_keys(db).intersection(c["key"] for c in changes))
+        digest = _digest([_identity(db), _identity(source), changes, status, sorted(items), locked])
         if apply:
             if apply != digest:
                 raise ValueError("Stale merge preview. Inspect the selected keys again.")
+            handoff.require_unlocked(db, (c["key"] for c in changes))
             if conflicts and not prefer_branch:
                 raise ValueError("Conflicting changes. Resolve explicitly or narrow the keys.")
             if not changes or any(s["state"] in ("running", "ready", "invalid") for s in status):
@@ -219,7 +221,7 @@ def merge(db, root, task, child, keys=None, apply=None, prefer_branch=False, *, 
                 key = change["key"]
                 db.execute("INSERT OR REPLACE INTO merge_base VALUES(?,?,?)",
                            (_identity(source), key, json.dumps(merged[key])))
-        return dict(changes=changes, conflicts=conflicts, revision=digest, applied=bool(apply),
+        return dict(changes=changes, conflicts=conflicts, locked=locked, revision=digest, applied=bool(apply),
                     parent_pending=status[0]["pending"], branch_pending=status[1]["pending"])
 
 

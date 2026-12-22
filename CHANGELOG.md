@@ -1,5 +1,11 @@
 # Codex Relay release notes
 
+## 1.0.0rc7
+
+- Configure project draft triggers and chat-specific automatic writes and uploads in the local browser. Add optional user-message thresholds and PreCompact triggers.
+- Review individual changes, edit proposed wording and lock important memories against updates, deletion and branch merges. Preserve locks in encrypted backups.
+- Inspect local embedding coverage and preview missing passages. Send only explicitly selected passages after confirmation.
+
 ## 1.0.0rc6
 
 - Keep capturing and searching local follow-ups after a chat hands off its task. Require explicit selection by the active chat to queue follow-ups for main review.

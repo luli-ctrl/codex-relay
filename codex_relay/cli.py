@@ -160,12 +160,12 @@ def ingest(db, path, expected_session=None, *, root=None, require_complete=False
     return added
 
 
-def coverage(root):
+def coverage(root, session=None):
     """Compare just this conversation to its routed index, without copying or indexing text."""
-    if not os.getenv("CODEX_THREAD_ID"):
+    if not session and not os.getenv("CODEX_THREAD_ID"):
         return dict(state="no_current_chat")
     try:
-        session = storage.choose_task()
+        session = storage.choose_task(session)
         task, active = desktop.binding(root, session)
         path = project.session_file(session)
         database = storage.database_path(root, task)
@@ -380,9 +380,12 @@ def main():
                                         help="Inspect live hook discovery and trust using Codex CLI")
     sub.add_parser("setup", help="Initialize this project and install or upgrade its unmodified Skill")
     sub.add_parser("install-skill", help="Install the packaged skill in this project only")
-    auto = sub.add_parser("auto", help="Configure automatic draft generation on Stop")
+    auto = sub.add_parser("auto", help="Configure draft generation on Stop and optionally PreCompact")
     auto.add_argument("mode", choices=["status", "on", "off"], nargs="?", default="status")
     auto.add_argument("--min-chars", type=int)
+    auto.add_argument("--every-turns", type=int, default=0,
+                      help="Also trigger after N unreviewed user messages (0 disables)")
+    auto.add_argument("--before-compact", action="store_true", help="Start a pending draft before compaction")
     auto.add_argument("--on-change", action="store_true",
                       help="Also trigger on locally detected decisions or corrections below threshold")
     writes = sub.add_parser("auto-apply", help="Allow eligible future drafts to update this chat's memory")
@@ -542,7 +545,8 @@ def main():
             if args.command == "install-skill":
                 print(desktop.install_skill(root))
             elif args.command == "auto":
-                print(json.dumps(drafts.policy(root, args.mode, args.min_chars, args.on_change)))
+                print(json.dumps(drafts.policy(root, args.mode, args.min_chars, args.on_change,
+                                              every_turns=args.every_turns, before_compact=args.before_compact)))
             elif args.command == "preview":
                 print(json.dumps(desktop.preview(root, args.path), ensure_ascii=False))
             else:

@@ -148,6 +148,17 @@ class Branches(Sandbox):
         with self.assertRaises(ValueError):
             branches.lookup(self.child, self.root, "unrelated")
 
+    def test_locked_parent_blocks_merge(self):
+        self.fork()
+        self.append(self.child, self.child_file, "缓存采用远端", "cache")
+        with self.main:
+            self.main.execute("INSERT INTO memory_locks VALUES('cache')")
+        preview = self.merge(["cache"])
+        self.assertEqual(preview["locked"], ["cache"])
+        with self.assertRaisesRegex(ValueError, "locked"):
+            self.merge(["cache"], preview["revision"], True)
+        self.assertEqual(handoff.evidence(self.main, "cache")["session"], "main")
+
     def test_atomic_selection_and_source_provenance(self):
         self.fork()
         self.append(self.child, self.child_file, "缓存采用远端", "cache")
@@ -353,6 +364,14 @@ class Migration(Sandbox):
             self.restore()
         with self.assertRaises(ValueError):
             portable.backup(self.main,self.pack,self.secret)
+
+    def test_migrate_memory_locks(self):
+        with self.main:
+            self.main.execute("INSERT INTO memory_locks VALUES('cache')")
+        portable.backup(self.main,self.pack,self.secret)
+        self.restore()
+        with closing(connect(storage.database_path(self.other,"restored"))) as db:
+            self.assertEqual(handoff.locked_keys(db), {"cache"})
 
     def test_wrong_password_corruption_and_invalid_data(self):
         portable.backup(self.main,self.pack,self.secret)

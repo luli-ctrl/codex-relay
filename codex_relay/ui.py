@@ -1,4 +1,4 @@
-"""Local, project-scoped memory browser. Only explicit draft decisions and gap repairs can write."""
+"""Local, project-scoped memory browser. Changes require authenticated requests to explicit actions."""
 from contextlib import closing, contextmanager
 import hashlib
 from http.client import HTTPConnection, HTTPException
@@ -14,7 +14,8 @@ import threading
 import time
 import webbrowser
 
-from . import __version__, cli, desktop, drafts, handoff, project, siliconflow, storage
+from . import (__version__, autoembed, cli, desktop, drafts, handoff, project,
+               semantic, siliconflow, storage)
 
 ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
           "/style.css": ("style.css", "text/css")}
@@ -97,7 +98,10 @@ def overview(db, root, task):
     origin = (db.execute("SELECT parent,baseline FROM branch_origin").fetchone()
               if "branch_origin" in names else None)
     stats = drafts.stats(db) if "draft" in names else dict(state="idle", pending=0)
-    return dict(memory=handoff.current(db), chats=list(chats.values()), followups=followups,
+    locks = handoff.locked_keys(db)
+    entries = [dict(m, locked=m["key"] in locks, revision=fingerprint([m, m["key"] in locks]))
+               for m in handoff.current(db)]
+    return dict(memory=entries, chats=list(chats.values()), followups=followups,
                 parent=origin[0] if origin else parents.get(task),
                 inherited=sorted(json.loads(origin[1])) if origin else [],
                 children=sorted(c for c, p in parents.items() if p == task),
@@ -160,7 +164,167 @@ def decide(db, params):
                 or params.get("revision") != revision(conn, drafts.inspect(conn))):
             raise ValueError("Refresh before deciding")
 
-    drafts.resolve(db, params.get("ticket"), params["action"] == "apply", verify=verify)
+    drafts.resolve(db, params.get("ticket"), params["action"] == "apply", verify=verify,
+                   choices=params.get("choices"))
+    return dict(ok=True)
+
+
+def fingerprint(data):
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+
+def lock_memory(db, params):
+    key, target = params["key"], params["locked"]
+    if type(target) is not bool:
+        raise ValueError("Expected a lock state")
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE TABLE IF NOT EXISTS memory_locks(key TEXT PRIMARY KEY)")
+        item = next((m for m in handoff.current(db) if m["key"] == key), None)
+        locked = key in handoff.locked_keys(db)
+        if not item or target == locked or params["revision"] != fingerprint([item, locked]):
+            raise ValueError("Memory changed. Refresh.")
+        if target:
+            db.execute("INSERT INTO memory_locks VALUES(?)", (key,))
+        else:
+            db.execute("DELETE FROM memory_locks WHERE key=?", (key,))
+    return dict(ok=True)
+
+
+def settings(db, root, task):
+    cfg = project.settings(root)
+    bindings, _ = registry(root)
+    owners = [sid for sid, (bound, active) in bindings.items() if bound == task and active]
+    owner = owners[0] if len(owners) == 1 else None
+    if not owners and task not in bindings:
+        owner = task
+    if owner and not db.execute("SELECT 1 FROM sources WHERE session=?", (owner,)).fetchone():
+        owner = None
+    names = tables(db)
+    ready = {"auto_apply", "auto_embed", "draft", "embed_baseline"}.issubset(names)
+    extract = drafts.policy(root, "status") if cfg else dict(
+        enabled=False, min_chars=drafts.DEFAULT_CHARS, every_turns=0, on_change=False, before_compact=False)
+    apply = drafts.apply_policy(db, root, task) if ready else dict(enabled=False)
+    embed = autoembed.status(db, root, task) if ready else dict(enabled=False, state="off")
+    stats = drafts.stats(db) if ready else {}
+    version = fingerprint([task, owner, cfg, apply, embed, stats, db.execute(
+        "SELECT task FROM review_state").fetchone()])
+    return dict(owner=owner, initialized=bool(cfg), capture=bool(cfg.get("enabled")),
+                ready=ready, extract=extract, apply=apply, embed=embed, revision=version,
+                turns=stats.get("pending_turns", 0), chars=stats.get("pending_chars", 0),
+                models=list(siliconflow.MODELS), default_model=siliconflow.DEFAULT_MODEL)
+
+
+def vector_scope(params):
+    model, role = params["model"], params["role"]
+    if model not in siliconflow.MODELS or role not in ("user", "assistant", "all"):
+        raise ValueError("Invalid model or role")
+    return model, role
+
+
+def vector_status(db, params):
+    model, role = vector_scope(params)
+    progress = semantic.build(db, model, role=None if role == "all" else role, send=False)
+    return dict(total=progress["unique_passages"], missing=progress["remaining"])
+
+
+def vector_preview(db, params):
+    """Build a small, locally filtered page. Never send browser-supplied text."""
+    model, role = vector_scope(params)
+    offset = params.get("offset", 0)
+    if type(offset) is not int or offset < 0:
+        raise ValueError("Invalid start")
+    seen = semantic._cached(db, semantic._profile(model))
+    page, count = [], 0
+    for row, session, line, speaker, body in db.execute(
+            "SELECT rowid,session,line,role,body FROM messages WHERE ?='all' OR role=? ORDER BY rowid",
+            (role, role)):
+        parts = semantic._parts(row, speaker, body)
+        if not autoembed.eligible_parts(parts) or any(
+                mask(part.get(k, "")) != part.get(k, "") for part in parts for k in ("text", "selection")):
+            continue
+        for digest, text, _ in semantic.chunks(row, session, line, speaker, parts):
+            if digest in seen or mask(text) != text:
+                continue
+            seen.add(digest)
+            if offset <= count < offset + siliconflow.BATCH:
+                page.append(dict(digest=digest.hex(), role=speaker, session=session, line=line, text=text))
+            count += 1
+    identity = db.execute("SELECT task FROM review_state").fetchone()[0]
+    return dict(items=page, available=count, limit=siliconflow.BATCH,
+                revision=fingerprint([identity, model, role, offset, page]))
+
+
+_vector_lock = threading.Lock()
+
+
+def fill_vectors(db, params):
+    chosen = params["selected"]
+    if (params.get("send") is not True or not isinstance(chosen, list)
+            or not 1 <= len(chosen) <= siliconflow.BATCH or len(set(chosen)) != len(chosen)):
+        raise ValueError("Select and confirm individual passages")
+    with _vector_lock:
+        with db:
+            db.execute("BEGIN")
+            page = vector_preview(db, params)
+            selected = [(bytes.fromhex(i["digest"]), i["text"])
+                        for i in page["items"] if i["digest"] in chosen]
+            if params["revision"] != page["revision"] or len(selected) != len(chosen):
+                raise ValueError("Check the preview again")
+        try:
+            semantic.store_batch(db, params["model"], selected)
+        except siliconflow.MissingKey:
+            return dict(error="missing_key")
+        except siliconflow.EmbeddingError:
+            return dict(error="provider")
+    return dict(added=len(selected))
+
+
+_settings_lock = threading.Lock()
+
+
+def configure(db, root, task, params):
+    """One confirmed action at a time, scoped to the owner shown to the user."""
+    with _settings_lock:
+        current = settings(db, root, task)
+        owner = current["owner"]
+        if (params["revision"] != current["revision"] or params["owner"] != owner
+                or params.get("confirm") is not True):
+            raise ValueError("Refresh and confirm the current settings")
+        name, enabled = params["feature"], params["enabled"]
+        if type(enabled) is not bool or name not in ("extract", "apply", "embed"):
+            raise ValueError("Unknown automation setting")
+        mode = "on" if enabled else "off"
+        if name == "extract":
+            if enabled:
+                minimum, turns = params["min_chars"], params["every_turns"]
+                change, compact = params["on_change"], params["before_compact"]
+                if (type(minimum) is not int or not 1 <= minimum <= 10000000
+                        or type(turns) is not int or not 0 <= turns <= 10000
+                        or type(change) is not bool or type(compact) is not bool):
+                    raise ValueError("Invalid trigger")
+                drafts.policy(root, mode, minimum, change, every_turns=turns, before_compact=compact)
+            else:
+                drafts.policy(root, mode)
+        else:
+            if not current["ready"] or (enabled and (not owner or desktop.route(root, owner) != task)):
+                raise ValueError("Sync the active chat before enabling automation")
+
+            def check(project_root):
+                if desktop.route(project_root, owner) != task:
+                    raise ValueError("Ownership changed")
+                return cli.coverage(project_root, session=owner)
+
+            if name == "apply":
+                drafts.apply_policy(db, root, task, owner, mode, check)
+            elif enabled:
+                role, model = params["role"], params["model"]
+                if (params.get("send") is not True or role not in ("user", "assistant", "all")
+                        or model not in siliconflow.MODELS):
+                    raise ValueError("Confirm the provider and scope")
+                autoembed.enable(db, root, owner, role, model, check)
+            else:
+                autoembed.disable(db)
     return dict(ok=True)
 
 
@@ -172,8 +336,20 @@ def dispatch(root, default, params):
     path = storage.database_path(root, task)
     if action in ("gaps", "repair"):
         return cli.gaps(root, task, repair=action == "repair")
-    write = action in ("apply", "discard")
+    write = action in ("apply", "discard", "configure", "lock", "fill_vectors")
     with database(path, write) as db:
+        if action == "settings":
+            return settings(db, root, task)
+        if action == "configure":
+            return configure(db, root, task, params)
+        if action == "vector_preview":
+            return vector_preview(db, params)
+        if action == "fill_vectors":
+            return fill_vectors(db, params)
+        if action == "vectors":
+            return vector_status(db, params)
+        if action == "lock":
+            return lock_memory(db, params)
         if action == "overview":
             return overview(db, root, task)
         if action == "history":
@@ -277,7 +453,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(403)
         try:
             size = int(self.headers.get("Content-Length", "0"))
-            if not 0 < size <= 8192:
+            if not 0 < size <= 262144:
                 return self.reply(400)
             params = json.loads(self.rfile.read(size))
             action = params["action"]

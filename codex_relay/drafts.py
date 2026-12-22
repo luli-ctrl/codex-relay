@@ -18,7 +18,7 @@ def setup(db):
         epoch INTEGER, floor INTEGER, last_through INTEGER, applied INTEGER)""")
 
 
-def policy(root, mode, minimum=None, on_change=False):
+def policy(root, mode, minimum=None, on_change=False, *, every_turns=0, before_compact=False):
     cfg = project.settings(root)
     if not cfg:
         raise ValueError("Run relay init in this project first")
@@ -28,16 +28,22 @@ def policy(root, mode, minimum=None, on_change=False):
         raise ValueError("Use auto on --min-chars with a positive threshold")
     if on_change and mode != "on":
         raise ValueError("Use --on-change with auto on")
+    if type(every_turns) is not int or every_turns < 0 or ((every_turns or before_compact) and mode != "on"):
+        raise ValueError("Use auto on with a nonnegative --every-turns or --before-compact")
     if mode != "status":
         if mode == "off":
             cfg["review_epoch"] = cfg.get("review_epoch", 0) + 1
+        cfg["review_turns"] = every_turns
+        cfg["review_before_compact"] = before_compact
         cfg["review_on_change"] = on_change
         cfg["auto_review"] = mode == "on"
         cfg["min_chars"] = minimum or cfg.get("min_chars", DEFAULT_CHARS)
         project.save(root/project.SETTINGS, cfg)
     return dict(enabled=bool(cfg.get("auto_review") and cfg["enabled"]),
                 min_chars=cfg.get("min_chars", DEFAULT_CHARS),
-                on_change=bool(cfg.get("review_on_change")))
+                on_change=bool(cfg.get("review_on_change")),
+                every_turns=cfg.get("review_turns", 0),
+                before_compact=bool(cfg.get("review_before_compact")))
 
 
 def apply_policy(db, root, task, session=None, mode="status", check=None):
@@ -88,10 +94,11 @@ def audit(db):
 
 def stats(db):
     cursor, = db.execute("SELECT cursor FROM review_state").fetchone()
-    pending, chars = db.execute(
-        "SELECT count(*), coalesce(sum(length(body)),0) FROM messages WHERE rowid>?", (cursor,)
+    pending, chars, turns = db.execute(
+        "SELECT count(*), coalesce(sum(length(body)),0), count(CASE WHEN role='user' THEN 1 END) "
+        "FROM messages WHERE rowid>?", (cursor,)
     ).fetchone()
-    result = dict(reviewed=cursor, pending=pending, pending_chars=chars, state="idle")
+    result = dict(reviewed=cursor, pending=pending, pending_chars=chars, pending_turns=turns, state="idle")
     job = db.execute("SELECT ticket,state,started,start_cursor,stop_cursor,automatic,error "
                      "FROM draft WHERE slot=1").fetchone()
     if job and job[3] == cursor:
@@ -104,7 +111,8 @@ def stats(db):
     return result
 
 
-def reserve(db, automatic=False, minimum=DEFAULT_CHARS, on_change=False, *, through=None):
+def reserve(db, automatic=False, minimum=DEFAULT_CHARS, on_change=False, *, through=None,
+            every_turns=0, compact=False):
     with db:
         db.execute("BEGIN IMMEDIATE")
         info = stats(db)
@@ -112,7 +120,8 @@ def reserve(db, automatic=False, minimum=DEFAULT_CHARS, on_change=False, *, thro
             return None
         if automatic and info["state"] == "failed":
             return None
-        if automatic and info["pending_chars"] < minimum:
+        due = every_turns and info["pending_turns"] >= every_turns
+        if automatic and not compact and not due and info["pending_chars"] < minimum:
             if not on_change or not review.urgent(handoff.batch(db)[1]):
                 return None
         # Freeze the prefix. A concurrent ingest belongs to the following review.
@@ -174,6 +183,8 @@ def _review_hold(db, after, plan):
     token, data = handoff.batch(db, through=through)
     if token != plan["batch"]:
         return "stale_batch"
+    if handoff.locked_keys(db).intersection(op["key"] for op in plan["operations"]):
+        return "locked"
     if not review.assess(data, plan["operations"])["eligible"]:
         return "needs_review"
     return None
@@ -203,14 +214,15 @@ def run(db, root, ticket, runner=handoff.extract, *, task=None):
         finish(db, ticket, "failed", type(exc).__name__)
 
 
-def launch(db, root, task, automatic=False, *, through=None):
-    minimum, on_change = DEFAULT_CHARS, False
+def launch(db, root, task, automatic=False, *, through=None, compact=False):
+    minimum, on_change, every_turns = DEFAULT_CHARS, False, 0
     if automatic:
         cfg = policy(root, "status")
-        if not cfg["enabled"]:
+        if not cfg["enabled"] or (compact and not cfg["before_compact"]):
             return
-        minimum, on_change = cfg["min_chars"], cfg["on_change"]
-    ticket = reserve(db, automatic, minimum, on_change=on_change, through=through)
+        minimum, on_change, every_turns = cfg["min_chars"], cfg["on_change"], cfg["every_turns"]
+    ticket = reserve(db, automatic, minimum, on_change=on_change, through=through,
+                     every_turns=every_turns, compact=compact)
     if ticket:
         try:
             project.spawn_worker(root, task, "_worker", ticket)
@@ -235,6 +247,10 @@ def inspect(db):
         info["uncited_user_inputs"] = missing
         data = handoff.batch(db, through=plan["through"])[1]
         info["review"] = review.assess(data, plan["operations"])
+        info["locked"] = sorted(handoff.locked_keys(db).intersection(op["key"] for op in plan["operations"]))
+        if info["locked"]:
+            info["review"]["eligible"] = False
+            info["review"]["reasons"].append("locked")
         info["review"]["hold"] = plan.pop("review_hold", "manual_review")
         info["uncited_preview"] = {m["id"]: m["text"][:160] for m in data["messages"]
                                    if m["id"] in missing}
@@ -242,7 +258,26 @@ def inspect(db):
     return info
 
 
-def resolve(db, ticket, apply, *, verify=None):
+def select_changes(operations, choices):
+    """Review a fixed proposal. Never accept client-supplied keys, actions or sources."""
+    if not isinstance(choices, list) or len(choices) != len(operations):
+        raise ValueError("Review each proposed change")
+    selected = []
+    for op, choice in zip(operations, choices):
+        if (not isinstance(choice, dict) or choice.get("key") != op["key"]
+                or type(choice.get("accept")) is not bool or set(choice) - {"key","accept","value"}):
+            raise ValueError("Unexpected review decision")
+        if not choice["accept"]:
+            continue
+        if "value" in choice:
+            if op["action"] == "DELETE" or not isinstance(choice["value"], str):
+                raise ValueError("Cannot edit this change")
+            op = dict(op, value=choice["value"].strip())
+        selected.append(op)
+    return selected
+
+
+def resolve(db, ticket, apply, *, verify=None, choices=None):
     with db:
         db.execute("BEGIN IMMEDIATE")
         info = stats(db)
@@ -254,5 +289,8 @@ def resolve(db, ticket, apply, *, verify=None):
             if info["state"] != "ready":
                 raise ValueError("Only a validated proposal can be applied")
             plan = json.loads(db.execute("SELECT plan FROM draft WHERE ticket=?", (ticket,)).fetchone()[0])
+            if choices is not None:
+                handoff.check(db, plan)
+                plan["operations"] = select_changes(plan["operations"], choices)
             handoff.apply_locked(db, plan)
         db.execute("DELETE FROM draft WHERE ticket=?", (ticket,))

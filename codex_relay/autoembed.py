@@ -111,6 +111,11 @@ def launch(db, root, task, session):
         _finish(db, ticket, error=type(exc).__name__)
 
 
+def eligible_parts(parts):
+    return bool(parts) and not any(_PRIVATE.search(sf.redact(part.get(k, "")))
+                                   for part in parts for k in ("text", "selection"))
+
+
 def _next_batch(db, session, role, model, cursor, through):
     pending = {}
     skipped = 0
@@ -124,8 +129,7 @@ def _next_batch(db, session, role, model, cursor, through):
             cursor = line
             continue
         parts = semantic._parts(row, speaker, body)
-        if not parts or any(_PRIVATE.search(sf.redact(part.get(k, "")))
-                            for part in parts for k in ("text", "selection")):
+        if not eligible_parts(parts):
             skipped += 1
             cursor = line
             continue

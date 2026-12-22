@@ -6,6 +6,8 @@ const paths = {
   memory:'M12 3l10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5',
   review:'M8 5H5v16h14V5h-3M9 3h6v4H9zM8 13l3 3 5-5',
   branch:'M6 8v8m0 0c0-5 12-1 12-8M9 5a3 3 0 11-6 0 3 3 0 016 0m12 0a3 3 0 11-6 0 3 3 0 016 0M9 19a3 3 0 11-6 0 3 3 0 016 0',
+  settings:'M4 6h5m4 0h7M4 12h10m4 0h2M4 18h3m4 0h9M13 6a2 2 0 11-4 0 2 2 0 014 0m5 6a2 2 0 11-4 0 2 2 0 014 0m-7 6a2 2 0 11-4 0 2 2 0 014 0',
+  lock:'M5 10h14v11H5zM8 10V7a4 4 0 018 0v3M12 14v3',
   search:'M17 10a7 7 0 11-14 0 7 7 0 0114 0m-2 5 6 6',
   refresh:'M21 4v6h-6M3 20v-6h6M4 9a8.5 8.5 0 0116-1l1 2M3 14l1 2a8.5 8.5 0 0016-1',
   right:'M9 6l6 6-6 6', left:'M15 6l-6 6 6 6', menu:'M3 6h18M3 12h18M3 18h18',
@@ -19,7 +21,7 @@ const paths = {
 };
 const kinds = {goal:'目标',constraint:'约束',decision:'决策',progress:'进展',open:'待核实',next:'下一步',detail:'细节'};
 const states = {idle:'暂无提案',running:'生成中',failed:'生成失败',expired:'已超时',cancelled:'已取消',ready:'待审核',invalid:'未通过校验'};
-const tabs = {memory:'全部记忆',chat:'原始对话',review:'提案审核',branch:'旁支关系'};
+const tabs = {memory:'全部记忆',chat:'原始对话',review:'提案审核',branch:'旁支关系',settings:'自动化'};
 const roles = {user:'用户', assistant:'Codex'};
 function icon(name, size=17) {
   const ns='http://www.w3.org/2000/svg', svg=document.createElementNS(ns,'svg');
@@ -173,8 +175,212 @@ function render(target,options={}) {
   }
   content.replaceChildren();
   content.scrollTop=0;
-  ({memory:memories,chat:chatPage,review:reviewPage,branch:branches})[tab](options);
+  ({memory:memories,chat:chatPage,review:reviewPage,branch:branches,settings:settingsPage})[tab](options);
 }
+function ask(title, description, label, fn, danger=false) {
+  const dialog=$('#confirm'), ok=$('#ok');
+  $('#confirm h2').textContent=title;
+  $('#confirm p').textContent=description;
+  ok.textContent=label;
+  ok.className=danger?'danger':'primary';
+  ok.onclick=()=>{dialog.close();fn();};
+  dialog.showModal();
+  $('#cancel').focus();
+}
+function toggleMemory(m,button) {
+  const label=m.locked?'解锁':'锁定';
+  ask(label+'这条记忆？',m.locked?'解锁后，提案和旁支合并可以再次修改此条记忆。':
+    '锁定后，任何提案与旁支合并都无法修改或删除这条记忆，直到你解锁。', '确认'+label,async()=>{
+      button.disabled=true;
+      try {
+        await api('lock',{key:m.key,locked:!m.locked,revision:m.revision});
+        if (button.isConnected) await load(task,'memory',{key:m.key});
+        toast('记忆已'+label);
+      } catch {toast('记忆可能已变化，请刷新后核对。');button.disabled=false;}
+    },m.locked);
+}
+function checkbox(text,checked) {
+  const input=el('input');
+  input.type='checkbox';
+  input.checked=checked;
+  return {input,label:el('label','checkline',input,text)};
+}
+function numeric(label,value,min,max) {
+  const input=el('input');
+  Object.assign(input,{type:'number',min,max,required:true,value});
+  input.setAttribute('aria-label',label);
+  return {input,label:el('label','numeric',span('small',label),input)};
+}
+async function settingsPage() {
+  const page=box('page settings');
+  content.append(page);
+  try {
+    const s=await api('settings');
+    if (!page.isConnected) return;
+    const {owner,extract,apply,embed}=s;
+    const ownerName=owner?short(owner):'尚未同步主线聊天';
+    const chatReady=s.ready&&s.capture&&owner;
+    const disabled=!chatReady;
+    const status=(enabled)=>span('badge '+(enabled?'good':'detail'),enabled?'已开启':'已关闭');
+    const section=(name,scope,enabled,description)=>{
+      const card=box('panel',box('line wrap',box('row',el('h2','',name),status(enabled)),small(scope)),
+        el('p','intro',description));
+      page.append(card);
+      return card;
+    };
+    const commit=(feature,enabled,params,title,body)=>{
+      ask(title,body,enabled?'确认开启或保存':'确认关闭',async()=>{
+        const controls=[...page.querySelectorAll('button,select,input')];
+        const states=controls.map(c=>c.disabled);
+        controls.forEach(c=>c.disabled=true);
+        try {
+          await api('configure',{feature,enabled,owner,confirm:true,revision:s.revision,...params});
+          if (page.isConnected) await load(task,'settings');
+          toast('设置已更新');
+        } catch {
+          controls.forEach((c,i)=>c.disabled=states[i]);
+          page.querySelector('.problem')?.remove();
+          const msg=box('notice warn problem','保存失败。请刷新核对设置。启用聊天功能前，先在主线聊天执行 relay sync，确认本地记录完整。');
+          page.prepend(msg);
+          msg.scrollIntoView({block:'nearest'});
+        }
+      },!enabled);
+    };
+    page.append(box('line wrap',el('h2','','自动化设置'),small('主线聊天 · '+ownerName)),
+      el('p','intro','当前工程 · '+catalog.project+'　/　自动采集'+(s.capture?'已开启':'已关闭')+
+        '　/　待整理 '+s.turns+' 条用户消息，含助手回复共 '+s.chars.toLocaleString()+' 字符'));
+    if (!s.capture) page.append(box('notice warn','工程采集尚未开启。请先在目标工程中检查 relay status。'));
+    else if (!chatReady) page.append(box('notice warn','主线聊天尚未同步，请在该聊天执行 relay sync 后刷新。'));
+    const draftCard=section('自动提取','整个工程',extract.enabled,
+      '使用独立 Codex 进程整理主线消息，生成待审核提案。满足任一已选条件即可触发。');
+    const chars=numeric('待整理字符数',extract.min_chars,1,10000000);
+    const turns=numeric('用户消息数 · 0 表示关闭',extract.every_turns,0,10000);
+    const change=checkbox('发现更正、决策或确认时提前提取',extract.on_change);
+    const compact=checkbox('压缩前尝试提取',extract.before_compact);
+    const save=btn('primary',()=>{
+      if (!chars.input.reportValidity()||!turns.input.reportValidity()) return;
+      commit('extract',true,{min_chars:chars.input.valueAsNumber,every_turns:turns.input.valueAsNumber,
+        on_change:change.input.checked,before_compact:compact.input.checked},'保存工程的提取设置？',
+        '整个工程的各任务都生效。触发时会把未整理的主线消息、部分前文及当前记忆发送给 Codex，消耗模型额度。不会自动开启写入或向量化。');
+    },extract.enabled?'保存提取规则':'开启自动提取');
+    save.disabled=!s.capture;
+    const stop=btn('outline',()=>commit('extract',false,{},'关闭本工程自动提取？',
+      '同时使工程内各聊天的自动写入授权失效。已经发出的请求可能仍会完成。'),'关闭提取');
+    draftCard.append(box('row wrap triggers',chars.label,turns.label),
+      box('row wrap options',change.label,compact.label),box('actions',extract.enabled?stop:null,save));
+
+    const writeCard=section('自动写入','主线聊天 · '+ownerName,apply.enabled,
+      '只处理开启后新产生的低风险提案。批注、删除、指代不明、遗漏输入或修改已锁定记忆都需要审核。');
+    const write=btn(apply.enabled?'outline':'primary',()=>commit('apply',!apply.enabled,{},
+      apply.enabled?'关闭自动写入？':'允许自动修改正式记忆？',
+      '主线聊天 '+ownerName+'。'+(apply.enabled?'保留已写入的记忆，后续提案需要审核。':
+        '通过本地规则的后续自动提案将直接修改正式记忆并推进审核进度。规则可能误判。')),(apply.enabled?'关闭':'开启')+'自动写入');
+    write.disabled=!apply.enabled&&(disabled||!extract.enabled);
+    writeCard.append(box('actions',!extract.enabled?small('请先开启工程自动提取'):null,write));
+
+    const embedCard=section('自动向量化','主线聊天 · '+ownerName,embed.enabled,
+      '将开启后指定角色的新增文本片段发送给硅基流动。历史缺口不会自动补齐。只读查看覆盖率不发送内容。');
+    const rolesList=[['user','仅用户消息'],['assistant','仅助手消息'],['all','用户和助手']];
+    const role=select('向量化范围',rolesList,embed.role||'user',updateMeter);
+    const model=select('向量模型',s.models.map(x=>[x,x]),embed.model||s.default_model,updateMeter);
+    model.disabled=role.disabled=embed.enabled;
+    const meter=box('meter'), progress=el('progress');
+    let serial=0;
+    const preview=box('vector-preview');
+    async function previewMissing(offset=0) {
+      const seq=++serial, scope={model:model.value,role:role.value,offset};
+      preview.replaceChildren(small('正在检查本地片段…'));
+      try {
+        const result=await api('vector_preview',scope);
+        if (!page.isConnected||seq!==serial) return;
+        const count=result.available, end=offset+result.items.length;
+        const close=btn('link',()=>preview.replaceChildren(),'收起预览');
+        preview.replaceChildren(box('line',el('h3','','手动补齐历史向量'),close),
+          box('notice warn','仅列出通过本地过滤的未索引片段。可能包含私人信息和引用，请逐条核对。仅发送勾选的正文给硅基流动，不会开启自动向量化。'));
+        if (!result.items.length) {
+          preview.append(small('当前范围没有可补齐的片段。含常见敏感内容的消息会跳过。'));
+          return;
+        }
+        const checks=[], send=btn('primary',()=>{
+          const selected=checks.filter(c=>c.input.checked).map(c=>c.id);
+          ask('向硅基流动发送这 '+selected.length+' 个片段？',
+            '任务 '+short(task)+' · '+scope.model+'。此次仅发送本页选中的历史正文，服务可能计费。','确认发送',async()=>{
+              const buttons=embedCard.querySelectorAll('button,input');
+              buttons.forEach(b=>b.disabled=true);
+              role.disabled=model.disabled=true;
+              try {
+                const out=await api('fill_vectors',{...scope,revision:result.revision,selected,send:true});
+                if (!page.isConnected) return;
+                if (out.error) {
+                  preview.prepend(box('notice bad',out.error==='missing_key'?
+                    '当前记忆库进程没有密钥。请在设置了 SILICONFLOW_API_KEY 的终端重新启动 relay ui。':
+                    '请求未完成，请检查网络、密钥或额度，再刷新覆盖率。'));
+                } else {
+                  await updateMeter();
+                  toast('本次补齐 '+out.added+' 个片段');
+                }
+              } catch {
+                if (page.isConnected) {
+                  await updateMeter();
+                  toast('未能确认补齐结果，请重新检查缺失片段。');
+                }
+              } finally {
+                buttons.forEach(b=>b.disabled=false);
+                embedButton.disabled=!embed.enabled&&disabled;
+                role.disabled=model.disabled=embed.enabled;
+              }
+            },true);
+        },'发送已选片段');
+        send.disabled=true;
+        for (const item of result.items) {
+          const choice=checkbox(roles[item.role]+' · '+short(item.session)+' · 第 '+item.line+' 行',false);
+          checks.push({input:choice.input,id:item.digest});
+          choice.input.onchange=()=>{
+            const n=checks.filter(c=>c.input.checked).length;
+            send.disabled=!n;
+            send.textContent=n?'发送已选片段 ('+n+')':'发送已选片段';
+          };
+          preview.append(box('passage',choice.label,el('p','plain',item.text)));
+        }
+        const prev=btn('outline',()=>previewMissing(offset-result.limit),'上一页');
+        const next=btn('outline',()=>previewMissing(end),'下一页');
+        const summary=small((offset+1)+'–'+end+' / '+count+' 个可选片段');
+        preview.append(box('actions',summary,offset?prev:null,end<count?next:null,send));
+        preview.scrollIntoView({block:'start'});
+      } catch { if(seq===serial) preview.replaceChildren(small('无法预览，请刷新后重试。')); }
+    }
+    async function updateMeter() {
+      preview.replaceChildren();
+      const seq=++serial;
+      meter.replaceChildren(small('正在计算本地向量覆盖率…'));
+      try {
+        const result=await api('vectors',{role:role.value,model:model.value});
+        if (!page.isConnected||serial!==seq) return;
+        const n=result.total-result.missing;
+        progress.max=result.total||1;
+        progress.value=n;
+        progress.setAttribute('aria-label','向量覆盖率');
+        meter.replaceChildren(box('line wrap',el('strong','',result.total?(n*100/result.total).toFixed(1)+'%':'暂无数据'),
+          small('已覆盖 '+n+' / '+result.total+' 个去重片段 · 还差 '+result.missing+' 个')),progress);
+        if (result.missing) meter.append(btn('link',()=>previewMissing(),'预览缺失片段',icon('right',14)));
+      } catch {if (seq===serial) meter.replaceChildren(small('暂时无法统计，请刷新。'));}
+    }
+    const embedButton=btn(embed.enabled?'outline':'primary',()=>{
+      const params=embed.enabled?{}:{role:role.value,model:model.value,send:true};
+      commit('embed',!embed.enabled,params,embed.enabled?'关闭自动向量化？':'允许持续向硅基流动发送新增文本？',
+        embed.enabled?'已有向量会保留，已发出的请求可能继续。':
+        '主线聊天 '+ownerName+' · '+role.selectedOptions[0].text+' · '+model.value+'。消息可能包含引用和隐私内容。过滤无法识别全部敏感信息，服务可能计费。');
+    },(embed.enabled?'关闭':'开启')+'自动向量化');
+    embedButton.disabled=!embed.enabled&&disabled;
+    embedCard.append(box('row wrap',role,model),meter,preview);
+    if (embed.enabled) embedCard.append(small('新增 '+embed.added+' 个向量 · 待检查 '+embed.pending_messages+
+        ' 条 · 跳过 '+embed.skipped_messages+' 条'));
+    if (embed.state==='failed'||embed.state==='expired') embedCard.append(box('notice warn','后台任务已暂停。请检查密钥和网络，在主线聊天运行 relay auto-embed retry。'));
+    embedCard.append(box('actions',small('密钥从 Hook 环境读取'),embedButton));
+    updateMeter();
+  } catch(e) {page.replaceChildren(failure(e));}
+}
+
 function memories({key}={}) {
   const search=field('搜索记忆、标识或原文片段'), input=search.querySelector('input');
   const chips=box('chips'), list=box(''), pane=box('');
@@ -206,7 +412,7 @@ function memories({key}={}) {
       return;
     }
     for (const m of results) {
-      const b=btn('card',()=>choose(m,true),box('meta',badge(m.kind),el('code','truncate',m.key),icon('right',16)),el('p','',m.value));
+      const b=btn('card',()=>choose(m,true),box('meta',badge(m.kind),m.locked?icon('lock',14):null,el('code','truncate',m.key),icon('right',16)),el('p','',m.value));
       b.dataset.key=m.key;
       list.append(b);
     }
@@ -227,7 +433,8 @@ function memories({key}={}) {
     const back=btn('link',()=>split.classList.remove('opened'),icon('left'),'返回记忆列表');
     back.id='back';
     const evidence=box('panel',small('正在定位原文…'));
-    pane.replaceChildren(back,box('line',el('h2','','记忆详情'),copy(m.value)),
+    const lock=btn('link',()=>toggleMemory(m,lock),icon('lock',15),m.locked?'解锁':'锁定');
+    pane.replaceChildren(back,box('line',el('h2','','记忆详情'),box('row',lock,copy(m.value))),
       box('panel',box('row wrap',badge(m.kind),el('code','',m.key)),el('p','value',m.value),
         m.kind==='progress'?small('对话中报告的进展，接手时请复核。'):null),
       box('row evidence',icon('chat'),el('h3','','原文证据')),evidence);
@@ -351,7 +558,7 @@ async function reviewPage() {
   try {
     const info=await api('proposal');
     if (!page.isConnected) return;
-    const ops=info.proposal?.operations;
+    const ops=info.proposal?.operations, decisionsUI=[];
     const ready=info.state==='ready', omitted=info.uncited_user_inputs||[];
     const bar=box('line wrap',el('h2','',states[info.state]),btn('link',()=>render('chat',{pending:true}),
       '查看待整理消息 ('+info.pending+')',icon('right',14)));
@@ -372,7 +579,29 @@ async function reviewPage() {
         const panel=box('panel',box('row wrap',el('strong','',({ADD:'新增',UPDATE:'修改',DELETE:'删除'})[op.action]),
           badge(op.kind),el('code','',op.key)));
         if (c.before) panel.append(box('diff bad','− '+c.before));
-        if (c.after) panel.append(box('diff good','+ '+c.after));
+        const locked=info.locked.includes(op.key);
+        const accept=checkbox(locked?'已锁定，不能写入':'接受此项',!locked);
+        accept.input.disabled=locked;
+        const editor=c.after?el('textarea','change-input'):null;
+        if (editor) {
+          editor.value=c.after;
+          editor.maxLength=160;
+          editor.rows=Math.min(6,Math.max(1,Math.ceil(c.after.length/36)));
+          editor.setAttribute('aria-label','编辑提案 '+op.key);
+          editor.disabled=locked;
+          editor.oninput=()=>{
+            editor.value=editor.value.replace(/[\r\n]+/g,' ');
+            updateSelection();
+          };
+          panel.append(el('label','diff good row',span('','+'),editor,small('可编辑')));
+        }
+        decisionsUI.push({key:op.key,input:accept.input,editor,initial:c.after});
+        accept.input.onchange=()=>{
+          if (editor) editor.disabled=!accept.input.checked;
+          panel.classList.toggle('rejected',!accept.input.checked);
+          updateSelection();
+        };
+        panel.append(accept.label);
         if (c.issues.length) panel.append(small(c.issues.map(x=>issues[x]||x).join(' · ')));
         panel.append(el('blockquote','',op.quote),el('details','',el('summary','',roles[source.role]+' · 原文 #'+source.id),excerpt(source,op.quote)));
         page.append(panel);
@@ -390,27 +619,41 @@ async function reviewPage() {
       page.append(all);
     }
     const actions=box('actions',btn('danger',()=>confirmReview(false),'丢弃提案'));
-    if (ready) actions.append(btn('primary',()=>confirmReview(true),'通过整批'));
+    const submit=btn('primary',()=>confirmReview(true),'通过整批');
+    if (ready) {
+      actions.append(submit);
+      updateSelection();
+    }
     page.append(actions);
+    function decisions() {
+      return decisionsUI.map(({key,input,editor,initial})=>{
+        const decision={key,accept:input.checked};
+        if (editor&&input.checked&&editor.value!==initial) decision.value=editor.value.trim();
+        return decision;
+      });
+    }
+    function updateSelection() {
+      const choices=decisions(), n=choices.filter(c=>c.accept).length;
+      submit.textContent=n===ops.length&&!choices.some(c=>c.value!==undefined)?'通过整批':
+        n?'提交审核 ('+n+'/'+ops.length+')':'全部拒绝并完成审核';
+      submit.disabled=choices.some(c=>c.value!==undefined&&(!c.value||c.value.length>160||/[\r\n]/.test(c.value)));
+    }
     function confirmReview(apply) {
-      const dialog=$('#confirm'), ok=$('#ok');
-      const label=apply?'通过整批':'丢弃提案';
-      $('#confirm h2').textContent='确认'+label+'？';
-      $('#confirm p').textContent='任务 '+short(task)+'。'+(apply?'将写入 '+ops.length+' 项修改，并把整批消息标为已整理。'+
-        (omitted.length?'其中有 '+omitted.length+' 条用户输入未引用。':''):'保留当前记忆和待整理消息，丢弃后需重新生成提案。');
-      ok.textContent='确认'+label;
-      ok.className=apply?'primary':'danger';
-      ok.onclick=async()=>{
-        dialog.close();
+      const choices=apply?decisions():null;
+      const n=apply?choices.filter(c=>c.accept).length:0;
+      const edited=apply?choices.filter(c=>c.value!==undefined).length:0;
+      const label=apply?(submit.textContent==='通过整批'?'通过整批':'提交审核'):'丢弃提案';
+      const description=apply?'写入 '+n+' 项，其中已编辑 '+edited+' 项，拒绝 '+(ops.length-n)+
+        ' 项。整批消息都会标为已整理，拒绝项不会留在队列。'+(omitted.length?'其中有 '+omitted.length+' 条用户输入未引用。':''):
+        '保留当前记忆和待整理消息，丢弃后需重新生成提案。';
+      ask('确认'+label+'？','任务 '+short(task)+'。'+description,'确认'+label,async()=>{
         for (const b of actions.children) b.disabled=true;
         try {
-          await api(apply?'apply':'discard',{ticket:info.ticket,revision:info.revision});
+          await api(apply?'apply':'discard',{ticket:info.ticket,revision:info.revision,choices});
           if (page.isConnected) await load(task,apply?'memory':'review');
-          toast(apply?'已通过本批提案':'提案已丢弃');
+          toast(apply?'审核已完成，写入 '+n+' 项':'提案已丢弃');
         } catch { toast('未能确认操作结果，请刷新后核对当前状态。'); }
-      };
-      dialog.showModal();
-      $('#cancel').focus();
+      },!apply||!n);
     }
   } catch(e) { page.replaceChildren(failure(e)); }
 }
@@ -459,7 +702,7 @@ $('#shade').onclick=()=>document.body.classList.remove('show');
 $('#cancel').onclick=()=>$('#confirm').close();
 document.addEventListener('keydown',e=>{
   if (e.key==='Escape') document.body.classList.remove('show');
-  if (e.key==='/' && !['INPUT','SELECT'].includes(e.target.tagName) && !$('#confirm').open) {
+  if (e.key==='/' && !['INPUT','SELECT','TEXTAREA'].includes(e.target.tagName) && !$('#confirm').open) {
     e.preventDefault();
     $('#content input')?.focus();
   }

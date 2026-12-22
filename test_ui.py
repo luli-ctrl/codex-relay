@@ -209,3 +209,88 @@ class Browser(unittest.TestCase):
                 proc.wait(timeout=5)
             proc.stdout.close()
             ui.runtime(self.root).with_suffix(".lock").unlink(missing_ok=True)
+
+    def test_partial_review_edit_and_reject(self):
+        self.add("存储改用数据库", "搜索方案采用关键词")
+        ticket = drafts.reserve(self.db)
+        drafts.run(self.db, self.root, ticket, lambda _: [
+            op("存储改用数据库", "2", action="UPDATE"), op("搜索方案采用关键词", "3", "search")])
+        revision = self.call("proposal")["revision"]
+        accepted = dict(key="storage", accept=True, value="存储采用数据库")
+        rejected = dict(key="search", accept=False)
+        for choices in ([accepted], [rejected, accepted], [dict(accepted, source="1"), rejected],
+                        [dict(accepted, value="   "), rejected], [dict(accepted, value="x"*161), rejected]):
+            with self.assertRaises(ValueError):
+                self.call("apply", ticket=ticket, revision=revision, choices=choices)
+            self.assertEqual(self.call("overview")["pending"], 2)
+        self.call("apply", ticket=ticket, revision=revision, choices=[accepted, rejected])
+        self.assertEqual(self.call("overview")["pending"], 0)
+        self.assertEqual(len(handoff.current(self.db)), 1)
+        evidence = handoff.evidence(self.db, "storage")
+        self.assertEqual(evidence["value"], accepted["value"])
+        self.assertEqual(evidence["quote"], "存储改用数据库")
+
+    def test_protect_memory_against_stale_decisions_and_writes(self):
+        old = self.draft()
+        rev = self.call("overview")["memory"][0]["revision"]
+        self.call("lock", key="storage", locked=True, revision=rev)
+        for locked in (True, False):
+            with self.assertRaises(ValueError):
+                self.call("lock", key="storage", locked=locked, revision=rev)
+        with self.assertRaises(ValueError):
+            self.call("apply", **old)
+        info = self.call("proposal")
+        self.assertEqual(info["locked"], ["storage"])
+        with self.assertRaises(ValueError):
+            handoff.apply(self.db, info["proposal"])
+        with self.assertRaises(ValueError):
+            self.call("apply", ticket=old["ticket"], revision=info["revision"])
+        self.assertEqual(drafts.stats(self.db)["pending"], 1)
+        new = self.call("overview")["memory"][0]["revision"]
+        self.call("lock", key="storage", locked=False, revision=new)
+        self.call("apply", ticket=old["ticket"], revision=self.call("proposal")["revision"])
+        self.assertEqual(self.call("overview")["pending"], 0)
+
+    def test_coverage_readout_is_local(self):
+        with patch.object(ui.siliconflow, "encode", side_effect=AssertionError):
+            result = self.call("vectors", model=ui.siliconflow.DEFAULT_MODEL, role="user")
+            self.assertEqual(result, dict(total=1, missing=1))
+            self.assertFalse(self.call("settings")["extract"]["enabled"])
+            with self.assertRaises(ValueError):
+                self.call("vectors", model="unknown", role="user")
+
+    def test_vector_preview_approval_scope_and_no_replay(self):
+        from test_semantic import fake
+        self.add("办公地址 https://example.org", "只上传明确选中的片段", "只上传明确选中的片段")
+        self.add("另一个用户请求", session="second")
+        scope = dict(model=ui.siliconflow.DEFAULT_MODEL,role="user")
+        with patch.object(ui.siliconflow,"encode",side_effect=fake) as provider:
+            page = self.call("vector_preview",**scope)
+            self.assertEqual(page["available"],3)
+            self.assertNotIn("example.org",str(page))
+            self.assertFalse(provider.called)
+            selected = page["items"][1]
+            data = dict(**scope,revision=page["revision"],selected=[selected["digest"]],send=True)
+            for invalid in (dict(send=False),dict(selected=[]),dict(selected=["made-up"]),
+                            dict(role="all"),dict(offset=1),dict(revision="outdated"),
+                            dict(selected=[selected["digest"]]*2)):
+                with self.assertRaises(ValueError):
+                    self.call("fill_vectors",**{**data,**invalid})
+            provider.assert_not_called()
+            self.assertEqual(self.call("fill_vectors",**data),dict(added=1))
+            provider.assert_called_once_with(["只上传明确选中的片段"],scope["model"])
+            self.assertEqual(self.call("vectors",**scope),dict(total=4,missing=3))
+            with self.assertRaises(ValueError):
+                self.call("fill_vectors",**data)
+            self.assertEqual(provider.call_count,1)
+
+    def test_vector_preview_pagination_and_missing_key(self):
+        self.add(*["额外样本"+str(n) for n in range(10)])
+        scope = dict(model=ui.siliconflow.DEFAULT_MODEL,role="all")
+        page = self.call("vector_preview",**scope,offset=8)
+        self.assertEqual(len(page["items"]),3)
+        with patch.dict(os.environ, SILICONFLOW_API_KEY=""):
+            self.assertEqual(self.call("fill_vectors",**scope,offset=8,revision=page["revision"],
+                                       selected=[page["items"][0]["digest"]],send=True),
+                             dict(error="missing_key"))
+        self.assertEqual(self.call("vectors",**scope),dict(total=11,missing=11))

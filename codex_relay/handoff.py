@@ -67,6 +67,7 @@ def setup(db):
         INSERT OR IGNORE INTO review_state VALUES(1,lower(hex(randomblob(16))),0);
         CREATE TABLE IF NOT EXISTS linked_quotes(
             id TEXT PRIMARY KEY, session TEXT, line INTEGER, role TEXT, quote TEXT);
+        CREATE TABLE IF NOT EXISTS memory_locks(key TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS memory(
             key TEXT PRIMARY KEY, kind TEXT, value TEXT, source TEXT, quote TEXT);
     """)
@@ -104,6 +105,17 @@ def split_message(row, role, body):
 def current(db):
     return [dict(zip(("key", "kind", "value", "source", "quote"), r))
             for r in db.execute("SELECT key,kind,value,source,quote FROM memory ORDER BY key")]
+
+
+def locked_keys(db):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_locks'").fetchone():
+        return set()
+    return {key for key, in db.execute("SELECT key FROM memory_locks")}
+
+
+def require_unlocked(db, keys):
+    if locked_keys(db).intersection(keys):
+        raise ValueError("A selected memory is locked. Unlock it before updating, deleting or merging.")
 
 
 def batch(db, size=32000, through=None):
@@ -217,6 +229,7 @@ def apply(db, plan):
 def apply_locked(db, plan):
     """Apply and advance the cursor inside the caller's immediate transaction."""
     check(db, plan)
+    require_unlocked(db, (op["key"] for op in plan["operations"]))
     for op in plan["operations"]:
         if op["action"] == "DELETE":
             db.execute("DELETE FROM memory WHERE key=:key", op)

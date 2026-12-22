@@ -217,3 +217,84 @@ class Automatic(unittest.TestCase):
         self.assertTrue(drafts.audit(self.db)["trigger"])
         self.assertIsNone(drafts.reserve(self.db, True))
         self.assertIsNotNone(drafts.reserve(self.db, True, on_change=True))
+
+    def test_annotation_assent_and_turn_threshold(self):
+        self.add('# Response annotations:\n<response-annotations>' +
+                 json.dumps([dict(text="使用新方案", annotation="这个很好，做吧"),
+                             dict(text="改用文件", annotation="怎么做？")]) +
+                 '</response-annotations>\n## My request:\n')
+        self.add("正在确认", "assistant")
+        info = drafts.audit(self.db)
+        self.assertEqual([m["intent"] for m in info["inputs"]], ["confirmation","question"])
+        self.assertTrue(info["trigger"])
+        self.assertEqual(drafts.stats(self.db)["pending_turns"],1)
+        self.assertIsNone(drafts.reserve(self.db,True,every_turns=2))
+        self.add("更多背景")
+        self.assertIsNotNone(drafts.reserve(self.db,True,every_turns=2))
+        self.assertIsNone(drafts.reserve(self.db,True,compact=True))
+        self.assertEqual(review.intent("这个很好，做吧？"),"question")
+        self.assertNotEqual(review.intent("先不要做吧"),"confirmation")
+
+    def test_precompact_must_be_enabled_and_never_duplicates(self):
+        event = dict(hook_event_name="PreCompact", session_id="demo",
+                     cwd=str(self.root), transcript_path=str(self.path))
+        with self.path.open("a") as stream:
+            stream.write(record("描述一个背景"))
+        with patch.object(project, "spawn_worker") as spawn:
+            project.capture(self.root, event, connect, ingest)
+            self.assertEqual(drafts.stats(self.db)["pending_turns"], 1)
+            spawn.assert_not_called()
+            drafts.policy(self.root, "on", before_compact=True)
+            for _ in range(2):
+                project.capture(self.root, event, connect, ingest)
+            spawn.assert_called_once()
+            self.assertTrue(drafts.stats(self.db)["automatic"])
+
+    def test_locked_auto_update_is_held(self):
+        self.policy("on")
+        self.add("存储方案采用文件")
+        self.run_draft([op("存储方案采用文件")])
+        with self.db:
+            self.db.execute("INSERT INTO memory_locks VALUES('storage')")
+        self.add("存储方案改用数据库")
+        status=self.run_draft([op("存储方案改用数据库","2",action="UPDATE")])
+        self.assertEqual(status["review"]["hold"],"locked")
+        self.assertEqual(status["locked"],["storage"])
+        self.assertEqual(handoff.current(self.db)[0]["value"],"存储方案采用文件")
+
+    def test_settings_confirmation_owner_and_scope(self):
+        from codex_relay import ui
+        def call(action, **kw):
+            return ui.dispatch(self.root,None,dict(action=action, task="demo", **kw))
+
+        def update(feature, enabled, **kwargs):
+            status=call("settings")
+            data=dict(feature=feature,enabled=enabled,confirm=True,owner=status["owner"],
+                      revision=status["revision"])
+            data.update(kwargs)
+            return call("configure", **data)
+
+        update("extract",False)
+        self.assertFalse(call("settings")["extract"]["enabled"])
+        rules=dict(min_chars=20000,every_turns=4,on_change=True,before_compact=True)
+        for invalid in (dict(confirm=False),dict(owner="unknown"),dict(revision="old"),
+                        dict(every_turns=-1),dict(before_compact="yes")):
+            with self.assertRaises(ValueError):
+                update("extract",True,**{**rules,**invalid})
+        update("extract",True,**rules)
+        self.assertEqual(call("settings")["extract"],dict(enabled=True,**rules))
+        update("apply",True)
+        self.assertTrue(call("settings")["apply"]["enabled"])
+        with self.assertRaises(ValueError):
+            update("embed",True,role="user",model=ui.siliconflow.DEFAULT_MODEL)
+        update("embed",True,role="user",model=ui.siliconflow.DEFAULT_MODEL,send=True)
+        self.assertEqual(call("settings")["embed"]["role"],"user")
+        update("extract",False)
+        self.assertFalse(call("settings")["apply"]["enabled"])
+        self.assertTrue(call("settings")["embed"]["enabled"])
+        update("embed",False)
+        self.assertFalse(call("settings")["embed"]["enabled"])
+        with self.path.open("a") as f:
+            f.write(record("尚未同步的消息"))
+        with self.assertRaises(ValueError):
+            update("embed",True,role="user",model=ui.siliconflow.DEFAULT_MODEL,send=True)

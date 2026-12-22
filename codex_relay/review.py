@@ -23,6 +23,11 @@ def intent(text):
     if re.search(r"改为|改用|改成|换成|切换到|纠正|更正|说错|之前不对|应该是|"
                  r"\b(?:instead|correction|change to|switch to)\b", s):
         return "correction"
+    # Bounded assent plus a directive, including a reply to a quoted suggestion.
+    # It may start a draft but never satisfies the auto-write grammar.
+    if re.fullmatch(r"(?:(?:这个很好|这个可以|很好|没问题|就这样|好的?|可以|同意)[，,。！! ]*)?"
+                    r"(?:做吧|你继续|继续做|开始吧|就按这个来|按这个(?:做|来|执行)|按你说的做|照这个做|往下做)", s):
+        return "confirmation"
     if re.fullmatch(r"(?:我)?(?:同意|确认|好|好的|可以|行|对|就这样|继续|可以了|没问题|"
                     r"ok(?:ay)?|yes|agreed|approved)", s):
         return "confirmation"

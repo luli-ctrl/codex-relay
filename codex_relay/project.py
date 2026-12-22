@@ -210,9 +210,9 @@ def capture(project, event, connect, ingest):
             if name == "Stop":
                 from . import autoembed
                 autoembed.launch(db, project, task, session)
-            if name == "Stop" and cfg.get("auto_review"):
+            if name in ("Stop", "PreCompact") and cfg.get("auto_review"):
                 from . import drafts
-                drafts.launch(db, project, task, automatic=True)
+                drafts.launch(db, project, task, automatic=True, compact=name == "PreCompact")
     except Exception as error:
         result.update(status="error", reason=type(error).__name__)
         raise

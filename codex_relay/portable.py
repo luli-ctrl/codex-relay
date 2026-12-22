@@ -60,6 +60,9 @@ def backup(db, path, secret):
             vectors = [(profile, digest.hex(), base64.b64encode(vector).decode("ascii"))
                        for profile, digest, vector in db.execute("SELECT profile,digest,vector FROM embeddings")]
         data = dict(messages=messages, cursor=cursor, memory=items, quotes=linked, vectors=vectors)
+        locks = handoff.locked_keys(db)
+        if locks:
+            data["locks"] = sorted(locks)
     payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf8")
     if len(payload) > LIMIT:
         raise ValueError("Task exceeds the 256 MiB portable data limit.")
@@ -95,7 +98,7 @@ def _read(path, secret):
         data = json.loads(cipher.decrypt(nonce, blob[end:], blob[:end]))
     except (InvalidTag, ValueError, RecursionError):
         raise ValueError("Wrong passphrase or invalid backup.") from None
-    if not isinstance(data, dict) or set(data) != {"messages", "cursor", "memory", "quotes", "vectors"}:
+    if not isinstance(data, dict) or set(data) - {"locks"} != {"messages", "cursor", "memory", "quotes", "vectors"}:
         raise ValueError("Invalid task manifest.")
     return data
 
@@ -134,6 +137,12 @@ def _restore(db, data, index):
         proof = handoff.resolve_source(db, item)
         handoff.validate(dict(messages=[proof["message"]], current=[]), [dict(item, action="ADD")])
         db.execute("INSERT INTO memory VALUES(:key,:kind,:value,:source,:quote)", item)
+    keys = data.get("locks", [])
+    if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
+        raise ValueError("Invalid memory locks")
+    if not set(keys).issubset(item["key"] for item in data["memory"]) or len(keys) != len(set(keys)):
+        raise ValueError("Unknown or duplicate locked memory")
+    db.executemany("INSERT INTO memory_locks VALUES(?)", ((k,) for k in keys))
     if data["vectors"]:
         db.execute("""CREATE TABLE embeddings(profile TEXT, digest BLOB, vector BLOB NOT NULL,
                    PRIMARY KEY(profile,digest)) WITHOUT ROWID""")
