@@ -1,5 +1,9 @@
 # Codex Relay release notes
 
+## 1.0.0rc8
+
+- Detect a newer browser page served by an earlier Relay process after an upgrade. Show both versions and restart instructions before loading task controls.
+
 ## 1.0.0rc7
 
 - Configure project draft triggers and chat-specific automatic writes and uploads in the local browser. Add optional user-message thresholds and PreCompact triggers.

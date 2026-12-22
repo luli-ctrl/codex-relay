@@ -147,6 +147,11 @@ class Browser(unittest.TestCase):
             self.assertEqual(request(**headers)[0], 403)
         self.assertEqual(json.loads(request()[1])["tasks"][0]["id"], "main")
 
+    def test_browser_and_service_versions_match(self):
+        version = self.call("catalog")["version"]
+        script = (Path(ui.__file__).parent / "web/app.js").read_text(encoding="utf8")
+        self.assertIn(f"const uiVersion='{version}';", script)
+
     def test_tab_lifetimes(self):
         with ui.server(self.root) as srv, patch.object(ui.time, "monotonic") as clock:
             a, b = "a"*32, "b"*32

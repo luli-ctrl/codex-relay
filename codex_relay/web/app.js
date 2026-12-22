@@ -1,4 +1,6 @@
 'use strict';
+// An already-running Python process can serve newer files after an in-place upgrade.
+const uiVersion='1.0.0rc8';
 const $ = s => document.querySelector(s);
 const paths = {
   folder:'M3 6a2 2 0 012-2h5l2 3h7a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2z',
@@ -135,11 +137,20 @@ async function load(id, target='memory', options={}) {
   try {
     const data=await api('catalog');
     if (gen!==generation) return;
-    catalog=data;
     $('#stop').disabled=false;
-    task=lookup(id)?.id || data.selected;
     $('#version').textContent='v'+data.version;
     $('#project').replaceChildren(icon('folder'),span('truncate',data.project));
+    if (data.version!==uiVersion) {
+      catalog=null;
+      $('#tasks').replaceChildren();
+      $('#tasklabel').replaceChildren();
+      $('#crumb').textContent=data.project;
+      content.replaceChildren(empty('请重启记忆库服务',
+        '页面版本 '+uiVersion+'，运行中的服务版本 '+data.version+'。请先保存其他标签页里的编辑，再点击右上角「关闭服务」，然后双击启动文件或运行 relay ui 重新打开。'));
+      return;
+    }
+    catalog=data;
+    task=lookup(id)?.id || data.selected;
     $('#tasklabel').replaceChildren('工程任务',span('num',data.tasks.length));
     drawTasks();
     if (id && id!==task) toast('上次查看的任务已不可用，已返回工程默认任务');

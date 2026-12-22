@@ -37,6 +37,8 @@ Use `relay gaps` to check all conversations linked to the task. Run `relay gaps 
 - Use `relay list`, `relay show KEY` and `relay search "terms" --role auto` for local evidence. Use `relay branch suggest "topic"` and then `relay branch start --only KEY KEY --topic "discussion goal"`. Use the returned prompt unchanged. Desktop invitations check the issuing chat and the full prompt. In it, `relay branch lookup KEY` resolves the inherited citation. The parent can preview `relay branch merge CHILD --only KEY`. Apply the reviewed selection with the same command plus `--apply REVISION`. Conflicts require a fresh decision. Both chats share workspace files.
 - Run `relay checkpoint --repo /path/to/repo` to record Git state. `relay doctor` checks the index, citations, capture and Git drift. It does not establish that every decision still matches the code. `relay trace index` indexes supported tool text and attachment references locally. `relay trace search TEXT` searches them. `relay trace clear` removes the current session's trace rows.
 
+If an upgrade leaves a previous server running, the new page shows both versions and blocks edits. Save work in other tabs, run `relay ui --stop`, then run `relay ui` again.
+
 ## Privacy and migration
 
 The project directory `.codex-relay/` contains sensitive plaintext and is ignored by Git by default. Do not commit it or share generated opening prompts. Redaction is incomplete. Keep uploads disabled unless the data is allowed to leave the device.
