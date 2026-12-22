@@ -1,46 +1,69 @@
-"""Non-secret, project-local embedding preferences. Never infer permission to send."""
-
-from . import project, siliconflow as sf, storage
+"""A single project file for embeddings. Never return the raw file in status responses."""
+from . import embedding_client as client, project, storage
 
 CONFIG = ".codex-relay/embedding.json"
 PROBE = "Codex Relay embedding check"
 
 
-def document(model):
-    if model not in sf.MODELS:
-        raise ValueError("Unsupported embedding model. Use relay embedding --help.")
-    return {"provider": "siliconflow", "model": model}
+def document(model=client.DEFAULT_MODEL):
+    return dict(api_url=client.DEFAULT_URL, api_key="", model=model, dimensions=client.DIM,
+                batch_size=client.BATCH, timeout_seconds=20, extra_body={}, extra_headers={})
+
+
+def _legacy(cfg):
+    return (set(cfg) == {"provider", "model"} and cfg["provider"] == "siliconflow"
+            and cfg["model"] in client.MODELS)
+
+
+def _read(root):
+    path = storage.private_root(root) / "embedding.json"
+    if not path.is_symlink() and not path.exists():
+        return document()
+    try:
+        data = project.read(path)
+    except (OSError, ValueError, RecursionError):
+        raise ValueError("Cannot read .codex-relay/embedding.json. Check the file and JSON.") from None
+    return document(data["model"]) if _legacy(data) else data
+
+
+def resolve(root, model=None):
+    data = _read(root)
+    if model is not None:
+        data["model"] = model
+    return client.parse(data)
 
 
 def default_model(root):
-    path = storage.private_root(root) / "embedding.json"
-    if not path.is_symlink() and not path.exists():
-        return sf.DEFAULT_MODEL
-    try:
-        cfg = project.read(path)
-    except (OSError, ValueError):
-        raise ValueError("Cannot read .codex-relay/embedding.json. Check the file and JSON.") from None
-    if set(cfg) != {"provider", "model"} or cfg["provider"] != "siliconflow":
-        raise ValueError("Expected only provider=siliconflow and model in .codex-relay/embedding.json. "
-                         "Keep credentials outside the project.")
-    return document(cfg["model"])["model"]
+    return resolve(root).model
 
 
 def initialize(root):
     path = storage.private_root(root) / "embedding.json"
-    if not path.exists() and not path.is_symlink():
-        project.save(path, document(sf.DEFAULT_MODEL))
+    if path.is_symlink():
+        return
+    if not path.exists():
+        project.save(path, document())
+        return
+    # Only migrate the precise two-field format shipped in rc9.
+    try:
+        data = project.read(path)
+    except (OSError, ValueError, RecursionError):
+        return
+    if _legacy(data):
+        project.save(path, document(data["model"]))
 
 
 def set_model(root, model):
     if not project.settings(root):
         raise ValueError("Run relay setup in this project first")
-    default_model(root)  # Preserve malformed or custom files for manual review.
-    project.save(root / CONFIG, document(model))
+    data = _read(root)
+    client.parse(data)
+    data["model"] = model
+    client.parse(data)
+    project.save(root / CONFIG, data)
 
 
 def last_hook_key(root):
-    # Report presence only, never a token, its hash or the associated conversation.
     try:
         event = project.read(storage.private_root(root) / "last-capture.json")
     except (OSError, ValueError):
@@ -49,7 +72,9 @@ def last_hook_key(root):
     return flag if type(flag) is bool else None
 
 
-def status(root):
-    return dict(document(default_model(root)), dimensions=sf.DIM, config=CONFIG,
-                key_present=sf.key_present(), last_hook_key_present=last_hook_key(root),
-                available_models=list(sf.MODELS))
+def status(root, target=None):
+    cfg = target or resolve(root)
+    return dict(origin=cfg.origin, model=cfg.model, dimensions=cfg.dimensions,
+                send_dimensions=cfg.send_dimensions, batch_size=cfg.batch_size,
+                timeout_seconds=cfg.timeout_seconds, config=CONFIG, key_present=bool(cfg.api_key),
+                last_hook_key_present=last_hook_key(root))

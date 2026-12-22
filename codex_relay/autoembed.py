@@ -3,7 +3,7 @@ import re
 import secrets
 import time
 
-from . import desktop, project, semantic, siliconflow as sf
+from . import desktop, embedding, project, semantic, embedding_client as sf
 
 LEASE = 120
 # Best effort only. Check the whole message before chunking, including decoded quotes.
@@ -20,11 +20,25 @@ def setup(db):
             slot INTEGER PRIMARY KEY CHECK(slot=1), session TEXT, epoch INTEGER, role TEXT,
             model TEXT, cursor INTEGER, through INTEGER, ticket TEXT, started INTEGER,
             error TEXT, added INTEGER, skipped INTEGER);
+        CREATE TABLE IF NOT EXISTS embed_destination(
+            slot INTEGER PRIMARY KEY CHECK(slot=1), fingerprint TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS embed_baseline(digest BLOB PRIMARY KEY) WITHOUT ROWID;
     """)
 
 
+def _authorized(db, root, model):
+    target = embedding.resolve(root, model)
+    exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='embed_destination'").fetchone()
+    row = db.execute("SELECT fingerprint FROM embed_destination").fetchone() if exists else None
+    # Existing grants before rc10 were restricted to a single provider.
+    expected = row[0] if row else sf.endpoint(model).profile
+    if target.profile != expected:
+        raise ValueError("Embedding configuration changed. Disable and re-enable to confirm.")
+    return target
+
+
 def enable(db, root, session, role, model, check):
+    target = model if isinstance(model, sf.Endpoint) else embedding.resolve(root, model)
     cfg = project.settings(root)
     if not cfg.get("enabled"):
         raise ValueError("Enable project capture first.")
@@ -41,14 +55,19 @@ def enable(db, root, session, role, model, check):
         db.execute("DELETE FROM embed_baseline")
         db.executemany("INSERT OR IGNORE INTO embed_baseline VALUES(?)",
                        ((digest,) for digest, _, _ in semantic._passages(db)))
+        db.execute("CREATE TABLE IF NOT EXISTS embed_destination("
+                   "slot INTEGER PRIMARY KEY CHECK(slot=1), fingerprint TEXT NOT NULL)")
+        db.execute("INSERT OR REPLACE INTO embed_destination VALUES(1,?)", (target.profile,))
         db.execute("""INSERT OR REPLACE INTO auto_embed VALUES(
                    1,?,?,?,?,?,NULL,NULL,NULL,NULL,0,0)""",
-                   (session, cfg.get("embed_epoch", 0), role, model, source[0]))
+                   (session, cfg.get("embed_epoch", 0), role, target.model, source[0]))
 
 
 def disable(db):
     with db:
         db.execute("DELETE FROM auto_embed")
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='embed_destination'").fetchone():
+            db.execute("DELETE FROM embed_destination")
         db.execute("DELETE FROM embed_baseline")
 
 
@@ -72,6 +91,10 @@ def status(db, root, task, session=None):
         state = "failed"
     elif ticket:
         state = "expired" if time.time() - started > LEASE else "running"
+    try:
+        _authorized(db, root, model)
+    except (ValueError, OSError):
+        state = "changed"
     pending, = db.execute("SELECT count(*) FROM messages WHERE session=? AND line>?",
                           (owner, cursor)).fetchone()
     return dict(enabled=True, state=state, role=role, model=model, added=added,
@@ -141,7 +164,7 @@ def _next_batch(db, session, role, model, cursor, through):
             if indexed and db.execute("SELECT 1 FROM embeddings WHERE profile=? AND digest=?",
                                       (profile, digest)).fetchone():
                 continue
-            if len(pending) == sf.BATCH:
+            if len(pending) == model.batch_size:
                 # A long message may span batches. Revisit it using the committed cache.
                 return list(pending.items()), cursor, skipped
             pending[digest] = passage
@@ -155,12 +178,13 @@ def run(db, root, task, ticket):
                             WHERE ticket=?""", (ticket,)).fetchone()
         if not row:
             return
-        batch, cursor, skipped = _next_batch(db, *row)
+        target = _authorized(db, root, row[2])
+        batch, cursor, skipped = _next_batch(db, row[0], row[1], target, row[3], row[4])
         if (status(db, root, task, row[0])["state"] != "running" or
                 not db.execute("SELECT 1 FROM auto_embed WHERE ticket=?", (ticket,)).fetchone()):
             return
         if batch:
-            semantic.store_batch(db, row[2], batch)
+            semantic.store_batch(db, target, batch)
         _finish(db, ticket, cursor=cursor, added=len(batch), skipped=skipped)
     except Exception as exc:
         # Never store provider bodies, local paths, credentials or transcript excerpts.

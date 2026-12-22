@@ -1,6 +1,6 @@
 'use strict';
 // An already-running Python process can serve newer files after an in-place upgrade.
-const uiVersion='1.0.0rc9';
+const uiVersion='1.0.0rc10';
 const $ = s => document.querySelector(s);
 const paths = {
   folder:'M3 6a2 2 0 012-2h5l2 3h7a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2z',
@@ -240,7 +240,7 @@ async function settingsPage() {
       return card;
     };
     const commit=(feature,enabled,params,title,body)=>{
-      ask(title,body,feature==='default_model'?'保存默认模型':enabled?'确认开启或保存':'确认关闭',async()=>{
+      ask(title,body,enabled?'确认开启或保存':'确认关闭',async()=>{
         const controls=[...page.querySelectorAll('button,select,input')];
         const states=controls.map(c=>c.disabled);
         controls.forEach(c=>c.disabled=true);
@@ -289,36 +289,33 @@ async function settingsPage() {
     write.disabled=!apply.enabled&&(disabled||!extract.enabled);
     writeCard.append(box('actions',!extract.enabled?small('请先开启工程自动提取'):null,write));
 
-    const prefs=box('panel',box('line wrap',el('h2','','嵌入模型'),small('整个工程 · 硅基流动 · 1024 维')));
+    const prefs=box('panel',box('line wrap',el('h2','','嵌入模型'),small('工程配置 · .codex-relay/embedding.json')));
     page.append(prefs);
     if (s.default_model) {
-      const choose=select('工程默认嵌入模型',s.models.map(x=>[x,x]),s.default_model,()=>{
-        saveModel.disabled=!s.initialized||choose.value===s.default_model;
-      });
-      const saveModel=btn('outline',()=>commit('default_model',true,{model:choose.value},
-        '保存工程默认嵌入模型？',choose.value+' 将用于建索引、混合搜索和以后开启的自动向量化。已有向量和已开启的聊天设置保持不变。保存不会发送数据。'),'保存默认模型');
-      saveModel.disabled=true;
-      prefs.append(el('p','intro','不同模型的索引分开保存。更换默认模型不会转换已有向量，也不会开启上传。'),
-        box('row wrap',choose,saveModel));
+      prefs.append(el('p','intro',s.origin+' · '+s.default_model+' · '+s.dimensions+' 维'),
+        small(s.key_present?'已读取 API Key，尚未验证。':'未读取到 API Key。无鉴权服务可直接使用。'),
+        el('p','intro','在配置文件中修改接口地址、密钥、模型和维度，保存后刷新本页。密钥不会在页面显示。'));
     } else {
       prefs.append(box('notice bad','无法读取 .codex-relay/embedding.json，请在工程目录运行 relay embedding status 检查。'));
     }
-    prefs.append(el('p','intro',s.key_present?'记忆库进程已检测到密钥，尚未验证。':
-      '记忆库进程未检测到密钥。可离线预览，发送前请在已设置 SILICONFLOW_API_KEY 的终端重启 relay ui。'),
-      small('本工程最近一次采集 Hook · '+(s.last_hook_key_present==null?'暂无密钥状态':
-        s.last_hook_key_present?'检测到密钥，尚未验证':'未检测到密钥')+'。此记录可能来自其他聊天。'));
     const embedCard=section('自动向量化','主线聊天 · '+ownerName,embed.enabled,
-      '将开启后指定角色的新增文本片段发送给硅基流动。历史缺口不会自动补齐。只读查看覆盖率不发送内容。');
-    if (!s.default_model && !embed.enabled) return;
+      '仅发送开启后指定角色的新增文本片段。查看覆盖率和预览历史缺口均在本机完成。');
+    if (embed.enabled) embedCard.append(small('授权模型 · '+embed.model));
+    if (embed.state==='changed') embedCard.append(box('notice warn','接口配置已变化，后台发送已暂停。请核对配置后关闭并重新开启。'));
+    const disableEmbed=()=>commit('embed',false,{},'关闭自动向量化？','已有向量会保留，已发出的请求可能继续。');
+    if (!s.default_model) {
+      if (embed.enabled) embedCard.append(btn('outline',disableEmbed,'关闭自动向量化'));
+      return;
+    }
     const rolesList=[['user','仅用户消息'],['assistant','仅助手消息'],['all','用户和助手']];
     const role=select('向量化范围',rolesList,embed.role||'user',updateMeter);
-    const model=select('向量模型',s.models.map(x=>[x,x]),embed.model||s.default_model,updateMeter);
-    model.disabled=role.disabled=embed.enabled;
+    const model=s.default_model;
+    role.disabled=embed.enabled;
     const meter=box('meter'), progress=el('progress');
     let serial=0;
     const preview=box('vector-preview');
     async function previewMissing(offset=0) {
-      const seq=++serial, scope={model:model.value,role:role.value,offset};
+      const seq=++serial, scope={model,role:role.value,offset};
       preview.replaceChildren(small('正在检查本地片段…'));
       try {
         const result=await api('vector_preview',scope);
@@ -326,24 +323,24 @@ async function settingsPage() {
         const count=result.available, end=offset+result.items.length;
         const close=btn('link',()=>preview.replaceChildren(),'收起预览');
         preview.replaceChildren(box('line',el('h3','','手动补齐历史向量'),close),
-          box('notice warn','仅列出通过本地过滤的未索引片段。可能包含私人信息和引用，请逐条核对。仅发送勾选的正文给硅基流动，不会开启自动向量化。'));
+          box('notice warn','仅列出通过本地过滤的未索引片段。可能包含私人信息和引用，请逐条核对。仅向 '+result.origin+' 发送勾选的正文，不会开启自动向量化。'));
         if (!result.items.length) {
           preview.append(small('当前范围没有可补齐的片段。含常见敏感内容的消息会跳过。'));
           return;
         }
         const checks=[], send=btn('primary',()=>{
           const selected=checks.filter(c=>c.input.checked).map(c=>c.id);
-          ask('向硅基流动发送这 '+selected.length+' 个片段？',
+          ask('向 '+result.origin+' 发送这 '+selected.length+' 个片段？',
             '任务 '+short(task)+' · '+scope.model+'。此次仅发送本页选中的历史正文，服务可能计费。','确认发送',async()=>{
               const buttons=embedCard.querySelectorAll('button,input');
               buttons.forEach(b=>b.disabled=true);
-              role.disabled=model.disabled=true;
+              role.disabled=true;
               try {
                 const out=await api('fill_vectors',{...scope,revision:result.revision,selected,send:true});
                 if (!page.isConnected) return;
                 if (out.error) {
                   preview.prepend(box('notice bad',out.error==='missing_key'?
-                    '当前记忆库进程没有密钥。请在设置了 SILICONFLOW_API_KEY 的终端重新启动 relay ui。':
+                    '请在 .codex-relay/embedding.json 中填写 api_key，保存后刷新。':
                     '请求未完成，请检查网络、密钥或额度，再刷新覆盖率。'));
                 } else {
                   await updateMeter();
@@ -357,7 +354,7 @@ async function settingsPage() {
               } finally {
                 buttons.forEach(b=>b.disabled=false);
                 embedButton.disabled=!embed.enabled&&disabled;
-                role.disabled=model.disabled=embed.enabled;
+                role.disabled=embed.enabled;
               }
             },true);
         },'发送已选片段');
@@ -384,7 +381,7 @@ async function settingsPage() {
       const seq=++serial;
       meter.replaceChildren(small('正在计算本地向量覆盖率…'));
       try {
-        const result=await api('vectors',{role:role.value,model:model.value});
+        const result=await api('vectors',{role:role.value,model});
         if (!page.isConnected||serial!==seq) return;
         const n=result.total-result.missing;
         progress.max=result.total||1;
@@ -396,17 +393,16 @@ async function settingsPage() {
       } catch {if (seq===serial) meter.replaceChildren(small('暂时无法统计，请刷新。'));}
     }
     const embedButton=btn(embed.enabled?'outline':'primary',()=>{
-      const params=embed.enabled?{}:{role:role.value,model:model.value,send:true};
-      commit('embed',!embed.enabled,params,embed.enabled?'关闭自动向量化？':'允许持续向硅基流动发送新增文本？',
-        embed.enabled?'已有向量会保留，已发出的请求可能继续。':
-        '主线聊天 '+ownerName+' · '+role.selectedOptions[0].text+' · '+model.value+'。消息可能包含引用和隐私内容。过滤无法识别全部敏感信息，服务可能计费。');
+      if (embed.enabled) return disableEmbed();
+      commit('embed',true,{role:role.value,model,send:true},'允许持续向 '+s.origin+' 发送新增文本？',
+        '主线聊天 '+ownerName+' · '+role.selectedOptions[0].text+' · '+model+'。消息可能包含引用和隐私内容。过滤无法识别全部敏感信息，服务可能计费。');
     },(embed.enabled?'关闭':'开启')+'自动向量化');
     embedButton.disabled=!embed.enabled&&disabled;
-    embedCard.append(box('row wrap',role,model),meter,preview);
+    embedCard.append(box('row wrap',role,small('预览模型 · '+model)),meter,preview);
     if (embed.enabled) embedCard.append(small('新增 '+embed.added+' 个向量 · 待检查 '+embed.pending_messages+
         ' 条 · 跳过 '+embed.skipped_messages+' 条'));
     if (embed.state==='failed'||embed.state==='expired') embedCard.append(box('notice warn','后台任务已暂停。请检查密钥和网络，在主线聊天运行 relay auto-embed retry。'));
-    embedCard.append(box('actions',small('密钥从 Hook 环境读取'),embedButton));
+    embedCard.append(box('actions',small('仅作用于当前主线聊天'),embedButton));
     updateMeter();
   } catch(e) {page.replaceChildren(failure(e));}
 }

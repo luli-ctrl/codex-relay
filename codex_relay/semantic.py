@@ -5,9 +5,8 @@ import re
 import sqlite3
 import struct
 
-from . import handoff, siliconflow as sf
+from . import handoff, embedding_client as sf
 
-VECTOR = struct.Struct(f"<{sf.DIM}f")
 WIDTH, OVERLAP = 800, 80
 
 
@@ -37,7 +36,18 @@ def prioritize(hits, prefer, limit):
 
 
 def _profile(model):
-    return f"siliconflow:{model}:{sf.DIM}:passages-v1"
+    return sf.endpoint(model).profile
+
+
+def vector_format(profile):
+    if profile in {f"siliconflow:{m}:{sf.DIM}:passages-v1" for m in sf.MODELS}:
+        dimensions = sf.DIM
+    else:
+        match = re.fullmatch(r"emb-v2:([1-9][0-9]{0,4}):[0-9a-f]{64}", profile)
+        if not match or int(match[1]) > sf.MAX_DIM:
+            raise ValueError("Invalid vector profile.")
+        dimensions = int(match[1])
+    return struct.Struct(f"<{dimensions}f")
 
 
 def _parts(row, role, body):
@@ -93,13 +103,14 @@ def _cached(db, profile):
 def store_batch(db, model, batch):
     """Send one bounded batch outside any transaction, then checkpoint it."""
     profile = _profile(model)
+    fmt = vector_format(profile)
     vectors = sf.encode([text for _, text in batch], model)
     with db:
         db.execute("""CREATE TABLE IF NOT EXISTS embeddings(
                    profile TEXT, digest BLOB, vector BLOB NOT NULL,
                    PRIMARY KEY(profile,digest)) WITHOUT ROWID""")
         db.executemany("INSERT OR REPLACE INTO embeddings VALUES(?,?,?)",
-                       [(profile, digest, VECTOR.pack(*v))
+                       [(profile, digest, fmt.pack(*v))
                         for (digest, _), v in zip(batch, vectors)])
 
 
@@ -107,8 +118,8 @@ def build(db, model=sf.DEFAULT_MODEL, *, send=False, limit=64, role=None):
     """Only send explicit bounded batches. Committed batches survive interrupted builds."""
     if limit < 1:
         raise ValueError("Use a positive passage limit.")
-    profile = _profile(model)
-    cached = _cached(db, profile)
+    cfg = sf.endpoint(model)
+    cached = _cached(db, cfg.profile)
     seen = set()
     todo = []
     for digest, passage, _ in _passages(db, role):
@@ -119,11 +130,11 @@ def build(db, model=sf.DEFAULT_MODEL, *, send=False, limit=64, role=None):
             todo.append((digest, passage))
     added = 0
     if send and todo:
-        for start in range(0, len(todo), sf.BATCH):
-            batch = todo[start:start+sf.BATCH]
+        for start in range(0, len(todo), cfg.batch_size):
+            batch = todo[start:start+cfg.batch_size]
             store_batch(db, model, batch)
             added += len(batch)
-    return dict(model=model, dimensions=sf.DIM, role=role, dry_run=not send,
+    return dict(model=cfg.model, dimensions=cfg.dimensions, role=role, dry_run=not send,
                 unique_passages=len(seen), batch_passages=len(todo),
                 batch_chars=sum(len(t) for _, t in todo), added=added,
                 remaining=len(seen-cached)-added)
@@ -140,6 +151,7 @@ def hybrid(db, query, lexical, role=None, model=sf.DEFAULT_MODEL, limit=10, *, p
     fallback = prioritize(lexical, prefer, limit)
     if not cached:
         return fallback, "No matching vector index. Using local keyword search."
+    fmt = vector_format(profile)
     scores = {}
     matches = {}
     missing = 0
@@ -154,7 +166,7 @@ def hybrid(db, query, lexical, role=None, model=sf.DEFAULT_MODEL, limit=10, *, p
             if digest not in scores:
                 blob, = db.execute("SELECT vector FROM embeddings WHERE profile=? AND digest=?",
                                    (profile, digest)).fetchone()
-                vector = VECTOR.unpack(blob)
+                vector = fmt.unpack(blob)
                 scores[digest] = sum(a*b for a, b in zip(q, vector))
             ident = _identity(hit)
             if ident not in matches or matches[ident][0] < scores[digest]:

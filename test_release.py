@@ -365,6 +365,19 @@ class Migration(Sandbox):
         with self.assertRaises(ValueError):
             portable.backup(self.main,self.pack,self.secret)
 
+    def test_migrate_custom_vectors_without_endpoint_credentials(self):
+        endpoint = semantic.sf.parse(dict(api_url="https://example.org/custom", model="custom",
+                                          dimensions=3, api_key="dummy-value"))
+        with patch.object(semantic.sf, "encode", side_effect=lambda texts, model: [[0,1,0]]*len(texts)):
+            semantic.build(self.main, endpoint, send=True)
+        portable.backup(self.main, self.pack, self.secret)
+        self.restore()
+        with closing(connect(storage.database_path(self.other, "restored"))) as db:
+            self.assertEqual(semantic.build(db, endpoint)["remaining"], 0)
+            self.assertGreater(semantic.build(db)["remaining"], 0)
+            profile, = db.execute("SELECT profile FROM embeddings LIMIT 1").fetchone()
+            self.assertRegex(profile, "^emb-v2:3:[0-9a-f]{64}$")
+
     def test_migrate_memory_locks(self):
         with self.main:
             self.main.execute("INSERT INTO memory_locks VALUES('cache')")

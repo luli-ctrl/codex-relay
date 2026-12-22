@@ -286,8 +286,8 @@ class Automatic(unittest.TestCase):
         update("apply",True)
         self.assertTrue(call("settings")["apply"]["enabled"])
         with self.assertRaises(ValueError):
-            update("embed",True,role="user",model=ui.siliconflow.DEFAULT_MODEL)
-        update("embed",True,role="user",model=ui.siliconflow.DEFAULT_MODEL,send=True)
+            update("embed",True,role="user",model=ui.embedding_client.DEFAULT_MODEL)
+        update("embed",True,role="user",model=ui.embedding_client.DEFAULT_MODEL,send=True)
         self.assertEqual(call("settings")["embed"]["role"],"user")
         update("extract",False)
         self.assertFalse(call("settings")["apply"]["enabled"])
@@ -297,4 +297,4 @@ class Automatic(unittest.TestCase):
         with self.path.open("a") as f:
             f.write(record("尚未同步的消息"))
         with self.assertRaises(ValueError):
-            update("embed",True,role="user",model=ui.siliconflow.DEFAULT_MODEL,send=True)
+            update("embed",True,role="user",model=ui.embedding_client.DEFAULT_MODEL,send=True)

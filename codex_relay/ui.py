@@ -15,7 +15,7 @@ import time
 import webbrowser
 
 from . import (__version__, autoembed, cli, desktop, drafts, embedding, handoff, project,
-               semantic, siliconflow, storage)
+               semantic, embedding_client, storage)
 
 ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
           "/style.css": ("style.css", "text/css")}
@@ -191,7 +191,7 @@ def lock_memory(db, params):
     return dict(ok=True)
 
 
-def settings(db, root, task):
+def settings(db, root, task, *, target_for_update=None):
     cfg = project.settings(root)
     bindings, _ = registry(root)
     owners = [sid for sid, (bound, active) in bindings.items() if bound == task and active]
@@ -208,34 +208,36 @@ def settings(db, root, task):
     embed = autoembed.status(db, root, task) if ready else dict(enabled=False, state="off")
     stats = drafts.stats(db) if ready else {}
     try:
-        model = embedding.default_model(root)
+        target = target_for_update or embedding.resolve(root)
     except (OSError, ValueError):
-        model = None  # Keep unrelated controls and the option to turn off uploads available.
-    version = fingerprint([task, owner, cfg, apply, embed, stats, model, db.execute(
+        target = None  # Keep unrelated controls and the option to turn off uploads available.
+    version = fingerprint([task, owner, cfg, apply, embed, stats, target.profile if target else None, db.execute(
         "SELECT task FROM review_state").fetchone()])
     return dict(owner=owner, initialized=bool(cfg), capture=bool(cfg.get("enabled")),
                 ready=ready, extract=extract, apply=apply, embed=embed, revision=version,
                 turns=stats.get("pending_turns", 0), chars=stats.get("pending_chars", 0),
-                models=list(siliconflow.MODELS), default_model=model,
-                key_present=siliconflow.key_present(), last_hook_key_present=embedding.last_hook_key(root))
+                default_model=target.model if target else None,
+                origin=target.origin if target else None,
+                dimensions=target.dimensions if target else None,
+                key_present=bool(target and target.api_key),
+                last_hook_key_present=embedding.last_hook_key(root))
 
 
-def vector_scope(params):
-    model, role = params["model"], params["role"]
-    if model not in siliconflow.MODELS or role not in ("user", "assistant", "all"):
+def vector_scope(root, params):
+    target = embedding.resolve(root)
+    role = params["role"]
+    if params["model"] != target.model or role not in ("user", "assistant", "all"):
         raise ValueError("Invalid model or role")
-    return model, role
+    return target, role
 
 
-def vector_status(db, params):
-    model, role = vector_scope(params)
+def vector_status(db, params, model, role):
     progress = semantic.build(db, model, role=None if role == "all" else role, send=False)
     return dict(total=progress["unique_passages"], missing=progress["remaining"])
 
 
-def vector_preview(db, params):
+def vector_preview(db, params, model, role):
     """Build a small, locally filtered page. Never send browser-supplied text."""
-    model, role = vector_scope(params)
     offset = params.get("offset", 0)
     if type(offset) is not int or offset < 0:
         raise ValueError("Invalid start")
@@ -252,35 +254,35 @@ def vector_preview(db, params):
             if digest in seen or mask(text) != text:
                 continue
             seen.add(digest)
-            if offset <= count < offset + siliconflow.BATCH:
+            if offset <= count < offset + model.batch_size:
                 page.append(dict(digest=digest.hex(), role=speaker, session=session, line=line, text=text))
             count += 1
     identity = db.execute("SELECT task FROM review_state").fetchone()[0]
-    return dict(items=page, available=count, limit=siliconflow.BATCH,
-                revision=fingerprint([identity, model, role, offset, page]))
+    return dict(items=page, available=count, limit=model.batch_size,
+                origin=model.origin, revision=fingerprint([identity, model.profile, role, offset, page]))
 
 
 _vector_lock = threading.Lock()
 
 
-def fill_vectors(db, params):
+def fill_vectors(db, params, model, role):
     chosen = params["selected"]
     if (params.get("send") is not True or not isinstance(chosen, list)
-            or not 1 <= len(chosen) <= siliconflow.BATCH or len(set(chosen)) != len(chosen)):
+            or not 1 <= len(chosen) <= model.batch_size or len(set(chosen)) != len(chosen)):
         raise ValueError("Select and confirm individual passages")
     with _vector_lock:
         with db:
             db.execute("BEGIN")
-            page = vector_preview(db, params)
+            page = vector_preview(db, params, model, role)
             selected = [(bytes.fromhex(i["digest"]), i["text"])
                         for i in page["items"] if i["digest"] in chosen]
             if params["revision"] != page["revision"] or len(selected) != len(chosen):
                 raise ValueError("Check the preview again")
         try:
-            semantic.store_batch(db, params["model"], selected)
-        except siliconflow.MissingKey:
+            semantic.store_batch(db, model, selected)
+        except embedding_client.MissingKey:
             return dict(error="missing_key")
-        except siliconflow.EmbeddingError:
+        except embedding_client.EmbeddingError:
             return dict(error="provider")
     return dict(added=len(selected))
 
@@ -291,14 +293,13 @@ _settings_lock = threading.Lock()
 def configure(db, root, task, params):
     """One confirmed action at a time, scoped to the owner shown to the user."""
     with _settings_lock:
-        current = settings(db, root, task)
+        target = (embedding.resolve(root) if params.get("feature") == "embed"
+                  and params.get("enabled") is True else None)
+        current = settings(db, root, task, target_for_update=target)
         owner = current["owner"]
         if (params["revision"] != current["revision"] or params["owner"] != owner
                 or params.get("confirm") is not True):
             raise ValueError("Refresh and confirm the current settings")
-        if params["feature"] == "default_model":
-            embedding.set_model(root, params["model"])
-            return dict(ok=True)
         name, enabled = params["feature"], params["enabled"]
         if type(enabled) is not bool or name not in ("extract", "apply", "embed"):
             raise ValueError("Unknown automation setting")
@@ -328,9 +329,9 @@ def configure(db, root, task, params):
             elif enabled:
                 role, model = params["role"], params["model"]
                 if (params.get("send") is not True or role not in ("user", "assistant", "all")
-                        or model not in siliconflow.MODELS):
+                        or model != target.model):
                     raise ValueError("Confirm the provider and scope")
-                autoembed.enable(db, root, owner, role, model, check)
+                autoembed.enable(db, root, owner, role, target, check)
             else:
                 autoembed.disable(db)
     return dict(ok=True)
@@ -350,12 +351,9 @@ def dispatch(root, default, params):
             return settings(db, root, task)
         if action == "configure":
             return configure(db, root, task, params)
-        if action == "vector_preview":
-            return vector_preview(db, params)
-        if action == "fill_vectors":
-            return fill_vectors(db, params)
-        if action == "vectors":
-            return vector_status(db, params)
+        if action in ("vector_preview", "fill_vectors", "vectors"):
+            handler = {"vector_preview": vector_preview, "fill_vectors": fill_vectors, "vectors": vector_status}
+            return handler[action](db, params, *vector_scope(root, params))
         if action == "lock":
             return lock_memory(db, params)
         if action == "overview":
@@ -374,7 +372,7 @@ def dispatch(root, default, params):
 def mask(value):
     if isinstance(value, str):
         return re.sub(r"(?i)(\b(?:relay\s+)?(?:accept|branch\s+join)\s+)[a-f0-9]{32}\b",
-                      r"\1[REDACTED]", siliconflow.redact(value))
+                      r"\1[REDACTED]", embedding_client.redact(value))
     if isinstance(value, dict):
         return {k: mask(v) for k, v in value.items()}
     if isinstance(value, list):

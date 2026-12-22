@@ -1,5 +1,11 @@
 # Codex Relay release notes
 
+## 1.0.0rc10
+
+- Configure an OpenAI-compatible embedding endpoint, API key, model, vector dimensions and optional provider parameters in one project file.
+- Separate indexes by configuration, keep legacy vectors readable, and pause automatic uploads when the destination changes.
+- Show the configured origin and dimensions in the browser. Never include credentials in status output or portable settings.
+
 ## 1.0.0rc9
 
 - Save a project embedding model through the browser or CLI. Keep credentials out of project files and preserve active chat grants.

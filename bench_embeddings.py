@@ -1,7 +1,8 @@
-"""Small, opt-in SiliconFlow retrieval smoke test. No project or chat inputs."""
+"""Small, opt-in embedding smoke test. Only synthetic texts are sent."""
 import argparse
 import time
-from codex_relay import siliconflow as sf
+from pathlib import Path
+from codex_relay import embedding, embedding_client as sf, project
 
 # Each query has one intended match in the document list.
 CASES = [
@@ -60,8 +61,9 @@ PROJECT = [
 
 
 def batches(items, model, query=False):
-    return [v for i in range(0, len(items), sf.BATCH)
-            for v in sf.encode(items[i:i+sf.BATCH], model, query=query)]
+    size = sf.endpoint(model).batch_size
+    return [v for i in range(0, len(items), size)
+            for v in sf.encode(items[i:i+size], model, query=query)]
 
 
 def evaluate(model, project=False):
@@ -77,7 +79,7 @@ def evaluate(model, project=False):
     for expected, query in enumerate(queries):
         scores = [sum(a*b for a, b in zip(query, v)) for v in vectors]
         ranks.append(sorted(range(len(scores)), key=scores.__getitem__, reverse=True).index(expected)+1)
-    print(model, "top1", ranks.count(1), "top3", sum(r <= 3 for r in ranks),
+    print(sf.endpoint(model).model, "top1", ranks.count(1), "top3", sum(r <= 3 for r in ranks),
           "queries", len(ranks), "MRR", round(sum(1/r for r in ranks)/len(ranks), 3),
           "seconds", round(time.monotonic()-start, 2), "misses",
           [i+1 for i, rank in enumerate(ranks) if rank != 1], flush=True)
@@ -87,13 +89,15 @@ def evaluate(model, project=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--send", required=True, action="store_true",
-                        help="Send synthetic data to SiliconFlow. May incur charges.")
-    parser.add_argument("--model", choices=sf.MODELS, nargs="+", default=sf.MODELS)
+                        help="Send synthetic data to the configured endpoint. May incur charges.")
+    parser.add_argument("--project", type=Path)
+    parser.add_argument("--model", nargs="+")
     parser.add_argument("--project-cases", action="store_true",
                         help="Use 16 synthetic project questions with similar alternatives")
     args = parser.parse_args()
-    for model in args.model:
+    root = args.project or project.locate(Path.cwd())
+    for model in args.model or [None]:
         try:
-            evaluate(model, args.project_cases)
-        except sf.EmbeddingError as error:
-            parser.exit(1, f"{model}: {error}\n")
+            evaluate(embedding.resolve(root, model), args.project_cases)
+        except (sf.EmbeddingError, ValueError, OSError) as error:
+            parser.exit(1, f"{error}\n")

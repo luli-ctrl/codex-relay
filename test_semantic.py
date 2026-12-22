@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from codex_relay import semantic, siliconflow as sf
+from codex_relay import semantic, embedding_client as sf
 from codex_relay.cli import connect, ingest, lookup, search
 from test_relay import record
 

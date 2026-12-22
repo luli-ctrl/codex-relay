@@ -1,0 +1,10 @@
+{
+  "api_url": "https://api.siliconflow.cn/v1/embeddings",
+  "api_key": "",
+  "model": "Qwen/Qwen3-Embedding-4B",
+  "dimensions": 1024,
+  "batch_size": 8,
+  "timeout_seconds": 20,
+  "extra_body": {},
+  "extra_headers": {}
+}

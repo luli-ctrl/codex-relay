@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from codex_relay import autoembed, desktop, project, semantic, siliconflow as sf, storage
+from codex_relay import autoembed, desktop, project, semantic, embedding_client as sf, storage
 from codex_relay.cli import connect, coverage, ingest
 from test_relay import record
 from test_semantic import fake
@@ -53,6 +53,23 @@ class AutoEmbed(unittest.TestCase):
     def status(self):
         return autoembed.status(self.db, self.root, "demo")
 
+    def test_background_destination_is_pinned(self):
+        data = dict(api_url="https://example.org/embeddings", model="local", dimensions=3, batch_size=1)
+        path = self.root/".codex-relay/embedding.json"
+        project.save(path, data)
+        autoembed.enable(self.db, self.root, "demo", "user", "local", coverage)
+        self.encode.side_effect = lambda texts, model: [[0,0,1] for _ in texts]
+        self.add("第一条", "第二条")
+        self.run_job()
+        self.assertEqual(self.encode.call_args.args[0], ["第一条"])
+        self.assertEqual(self.status()["pending_messages"], 1)
+        ticket = self.start()
+        project.save(path, dict(data, api_url="https://example.org/other"))
+        self.assertEqual(self.status()["state"], "changed")
+        self.run_job(ticket)
+        self.encode.assert_called_once()
+        self.assertEqual(self.status()["pending_messages"], 1)
+
     def test_default_off_and_missing_history_rejected(self):
         autoembed.launch(self.db, self.root, "demo", "demo")
         self.spawn.assert_not_called()
@@ -71,7 +88,7 @@ class AutoEmbed(unittest.TestCase):
         with self.db:
             self.db.execute("INSERT INTO messages VALUES('another',99,'user','其他对话')")
         self.run_job()
-        self.encode.assert_called_once_with(["保留"], sf.DEFAULT_MODEL)
+        self.encode.assert_called_once_with(["保留"], sf.endpoint(sf.DEFAULT_MODEL))
         self.assertEqual(self.status()["skipped_messages"], 4)
         self.assertEqual(self.status()["pending_messages"], 0)
         self.add("保留")
@@ -98,7 +115,7 @@ class AutoEmbed(unittest.TestCase):
         autoembed.launch(self.db, self.root, "demo", "demo")
         self.spawn.assert_called_once()
         self.run_job(ticket)
-        self.encode.assert_called_once_with(["第一批"], sf.DEFAULT_MODEL)
+        self.encode.assert_called_once_with(["第一批"], sf.endpoint(sf.DEFAULT_MODEL))
         self.assertEqual(self.status()["pending_messages"], 1)
         ticket = self.start()
         autoembed.disable(self.db)

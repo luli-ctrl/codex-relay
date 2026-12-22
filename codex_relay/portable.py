@@ -10,7 +10,7 @@ import re
 import secrets
 import tempfile
 
-from . import diagnostics, handoff, semantic, siliconflow, storage
+from . import diagnostics, handoff, semantic, embedding_client, storage
 
 MAGIC = b"CODEX-RELAY\x01"
 LIMIT = 256 * 1024 * 1024
@@ -115,7 +115,7 @@ def _restore(db, data, index):
         _validate_message(session, line, role, body)
         if type(row) is not int or row != n:
             raise ValueError("Invalid message sequence.")
-        body = siliconflow.redact(body)
+        body = embedding_client.redact(body)
         db.execute("INSERT INTO messages VALUES(?,?,?,?)", (session, line, role, body))
         index(db, n, role, body)
     cursor = data["cursor"]
@@ -146,12 +146,12 @@ def _restore(db, data, index):
     if data["vectors"]:
         db.execute("""CREATE TABLE embeddings(profile TEXT, digest BLOB, vector BLOB NOT NULL,
                    PRIMARY KEY(profile,digest)) WITHOUT ROWID""")
-        profiles = {semantic._profile(m) for m in siliconflow.MODELS}
         for profile, digest, string in data["vectors"]:
             vector = base64.b64decode(string, validate=True)
-            if (profile not in profiles or not re.fullmatch("[a-f0-9]{64}", digest)
-                    or len(vector) != semantic.VECTOR.size
-                    or not math.isclose(math.hypot(*semantic.VECTOR.unpack(vector)), 1, abs_tol=1e-5)):
+            fmt = semantic.vector_format(profile)
+            if (not re.fullmatch("[a-f0-9]{64}", digest)
+                    or len(vector) != fmt.size
+                    or not math.isclose(math.hypot(*fmt.unpack(vector)), 1, abs_tol=1e-5)):
                 raise ValueError("Invalid vector data.")
             db.execute("INSERT INTO embeddings VALUES(?,?,?)", (profile, bytes.fromhex(digest), vector))
 

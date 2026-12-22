@@ -257,8 +257,8 @@ class Browser(unittest.TestCase):
         self.assertEqual(self.call("overview")["pending"], 0)
 
     def test_coverage_readout_is_local(self):
-        with patch.object(ui.siliconflow, "encode", side_effect=AssertionError):
-            result = self.call("vectors", model=ui.siliconflow.DEFAULT_MODEL, role="user")
+        with patch.object(ui.embedding_client, "encode", side_effect=AssertionError):
+            result = self.call("vectors", model=ui.embedding_client.DEFAULT_MODEL, role="user")
             self.assertEqual(result, dict(total=1, missing=1))
             self.assertFalse(self.call("settings")["extract"]["enabled"])
             with self.assertRaises(ValueError):
@@ -268,8 +268,8 @@ class Browser(unittest.TestCase):
         from test_semantic import fake
         self.add("办公地址 https://example.org", "只上传明确选中的片段", "只上传明确选中的片段")
         self.add("另一个用户请求", session="second")
-        scope = dict(model=ui.siliconflow.DEFAULT_MODEL,role="user")
-        with patch.object(ui.siliconflow,"encode",side_effect=fake) as provider:
+        scope = dict(model=ui.embedding_client.DEFAULT_MODEL,role="user")
+        with patch.object(ui.embedding_client,"encode",side_effect=fake) as provider:
             page = self.call("vector_preview",**scope)
             self.assertEqual(page["available"],3)
             self.assertNotIn("example.org",str(page))
@@ -283,7 +283,7 @@ class Browser(unittest.TestCase):
                     self.call("fill_vectors",**{**data,**invalid})
             provider.assert_not_called()
             self.assertEqual(self.call("fill_vectors",**data),dict(added=1))
-            provider.assert_called_once_with(["只上传明确选中的片段"],scope["model"])
+            provider.assert_called_once_with(["只上传明确选中的片段"],ui.embedding.resolve(self.root))
             self.assertEqual(self.call("vectors",**scope),dict(total=4,missing=3))
             with self.assertRaises(ValueError):
                 self.call("fill_vectors",**data)
@@ -291,7 +291,7 @@ class Browser(unittest.TestCase):
 
     def test_vector_preview_pagination_and_missing_key(self):
         self.add(*["额外样本"+str(n) for n in range(10)])
-        scope = dict(model=ui.siliconflow.DEFAULT_MODEL,role="all")
+        scope = dict(model=ui.embedding_client.DEFAULT_MODEL,role="all")
         page = self.call("vector_preview",**scope,offset=8)
         self.assertEqual(len(page["items"]),3)
         with patch.dict(os.environ, SILICONFLOW_API_KEY=""):

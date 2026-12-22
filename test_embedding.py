@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from codex_relay import cli, embedding, project, siliconflow as sf, storage, ui
+from codex_relay import cli, embedding, project, embedding_client as sf, storage, ui
 from test_relay import record
 from test_semantic import fake
 
@@ -76,26 +76,22 @@ class EmbeddingSettings(unittest.TestCase):
         self.assertEqual(json.loads(self.command("embed"))["model"], model)
         with patch.object(sf, "encode", side_effect=fake) as provider:
             self.command("embed", "--send")
-            self.assertEqual(provider.call_args.args[1], model)
+            self.assertEqual(provider.call_args.args[1].model, model)
             self.command("search", "退货", "--hybrid")
-            provider.assert_called_with(["退货"], model, query=True)
+            provider.assert_called_with(["退货"], embedding.resolve(self.root), query=True)
             self.assertEqual(provider.call_count, 2)
         self.assertEqual(json.loads(self.command("embed", "--model", sf.DEFAULT_MODEL))["remaining"], 1)
         self.assertEqual(json.loads(self.command("embed"))["remaining"], 0)
 
-    def test_browser_saving_does_not_change_active_grant(self):
+    def test_file_update_does_not_change_active_model_or_enable_uploads(self):
         initial = self.browser()
         self.assertNotIn("sample-credential", str(initial))
-        params = dict(feature="default_model", model="BAAI/bge-m3", owner=initial["owner"],
-                      revision=initial["revision"], confirm=True)
+        params = dict(feature="embed", enabled=True, role="user", model=sf.DEFAULT_MODEL,
+                      owner=initial["owner"], revision=initial["revision"], confirm=True, send=True)
+        self.command("embedding", "set", "--model", "BAAI/bge-m3")
         with self.assertRaises(ValueError):
-            self.browser("configure", **dict(params, confirm=False))
-        with self.assertRaises(ValueError):
-            self.browser("configure", **dict(params, model="unknown"))
-        self.browser("configure", **params)
+            self.browser("configure", **params)
         self.assertFalse(self.browser()["embed"]["enabled"])
-        with self.assertRaises(ValueError):
-            self.browser("configure", **dict(params, model=sf.DEFAULT_MODEL))
         active = json.loads(self.command("auto-embed", "on", "--role", "user", "--send"))
         self.assertEqual(active["model"], "BAAI/bge-m3")
         self.command("embedding", "set", "--model", sf.DEFAULT_MODEL)
@@ -132,6 +128,109 @@ class EmbeddingSettings(unittest.TestCase):
             self.command("embedding", "set", "--model", sf.DEFAULT_MODEL, "--send", error=True)
             provider.assert_not_called()
             self.assertTrue(json.loads(self.command("embedding", "test", "--send"))["verified"])
-            provider.assert_called_once_with([embedding.PROBE], sf.DEFAULT_MODEL)
+            provider.assert_called_once_with([embedding.PROBE], embedding.resolve(self.root))
         with patch.dict(os.environ, SILICONFLOW_API_KEY=""):
             self.command("embedding", "test", "--send", error=True)
+
+    def test_legacy_upgrade_and_explicit_model_override(self):
+        self.config.write_text(json.dumps(dict(provider="siliconflow", model=sf.DEFAULT_MODEL)))
+        self.assertEqual(embedding.resolve(self.root).profile,
+                         "siliconflow:Qwen/Qwen3-Embedding-4B:1024:passages-v1")
+        self.command("setup")
+        self.assertEqual(json.loads(self.config.read_text()), embedding.document())
+        data = dict(api_url="https://example.org/api/embed", api_key="sample-credential",
+                    model="my-model", dimensions=3, extra_body=dict(custom=True))
+        project.save(self.config, data)
+        self.command("setup")
+        self.assertEqual(json.loads(self.config.read_text()), data)
+        self.command("embedding", "set", "--model", "custom/name")
+        self.assertEqual(json.loads(self.config.read_text()), dict(data, model="custom/name"))
+        self.assertEqual(json.loads(self.command("embed", "--model", "other"))["model"], "other")
+
+    def test_custom_endpoint_end_to_end(self):
+        from http.server import HTTPServer, BaseHTTPRequestHandler
+        import threading
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                requests.append((self.path, self.headers, data))
+                rows = [dict(index=i, embedding=[0, 3, 4]) for i in range(len(data["input"]))]
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps({"data": rows[::-1]}).encode())
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_port}"
+        data = dict(api_url=base+"/deployment/v2?version=hidden", api_key="local-example",
+                    model="custom/model", dimensions=3, batch_size=1, send_dimensions=True,
+                    document_prefix="passage: ", query_prefix="query: ", timeout_seconds=9,
+                    extra_body={"truncate": True}, extra_headers={"X-Team": "demo-header"})
+        project.save(self.config, data)
+        info = self.browser()
+        self.assertEqual(info["origin"], base)
+        self.assertEqual(info["dimensions"], 3)
+        for value in ["hidden", "local-example", "demo-header"]:
+            self.assertNotIn(value, str(info)+self.command("embedding")+repr(embedding.resolve(self.root)))
+        self.assertEqual(json.loads(self.command("embed"))["dimensions"], 3)
+        self.assertEqual(requests, [])
+        self.assertTrue(json.loads(self.command("embedding", "test", "--send"))["verified"])
+        self.assertEqual(requests[0][2]["input"], ["passage: "+embedding.PROBE])
+        self.assertEqual(json.loads(self.command("embed", "--send"))["added"], 1)
+        self.assertIn("退款", self.command("search", "退货", "--hybrid"))
+        self.assertEqual(requests[1][2]["input"], ["passage: 退款方案"])
+        self.assertEqual(requests[2][2]["input"], ["query: 退货"])
+        for path, headers, body in requests:
+            self.assertEqual(path, "/deployment/v2?version=hidden")
+            self.assertEqual(headers["Authorization"], "Bearer local-example")
+            self.assertEqual(headers["X-Team"], "demo-header")
+            self.assertEqual((body["model"], body["dimensions"], body["truncate"]), ("custom/model", 3, True))
+        project.save(self.config, dict(data, api_key="new-example", timeout_seconds=5))
+        self.assertEqual(json.loads(self.command("embed"))["remaining"], 0)
+        for change in (dict(dimensions=4), dict(model="new"), dict(api_url=base+"/other"),
+                       dict(extra_body={}), dict(document_prefix="")):
+            project.save(self.config, dict(data, **change))
+            self.assertEqual(json.loads(self.command("embed"))["remaining"], 1)
+        self.assertEqual(len(requests), 3)
+
+    def test_no_implicit_key_forwarding_and_wrong_dimensions(self):
+        data = dict(api_url="https://example.org/v1/embeddings", model="self-hosted", dimensions=3)
+        project.save(self.config, data)
+        self.assertFalse(self.browser()["key_present"])
+        with patch("http.client.HTTPSConnection") as http:
+            conn = http.return_value
+            res = conn.getresponse.return_value
+            res.status = 200
+            res.read.return_value = b'{"data":[{"embedding":[1,0]}]}'
+            self.command("embed", "--send", error=True)
+            self.assertEqual(json.loads(self.command("embed"))["remaining"], 1)
+            self.assertNotIn("Authorization", conn.request.call_args.kwargs["headers"])
+            self.assertNotIn("dimensions", json.loads(conn.request.call_args.kwargs["body"]))
+            res.status = 302
+            self.command("embedding", "test", "--send", error=True)
+            self.assertEqual(conn.request.call_count, 2)
+
+    def test_bad_options_and_changed_destination(self):
+        data = dict(api_url="https://example.org/embed", model="text-v2", dimensions=3)
+        for change in (dict(dimensions=0), dict(batch_size=True), dict(timeout_seconds=-1),
+                       dict(api_url="file:///tmp/demo"), dict(api_url="https://user@example.org"),
+                       dict(extra_body={"input": ["replaced"]}), dict(extra_headers={"Host": "invalid"}),
+                       dict(extra_headers={"X-Test": "a\nb"}), dict(send_dimensions="false")):
+            project.save(self.config, dict(data, **change))
+            self.command("embedding", error=True)
+        project.save(self.config, data)
+        scope = dict(model="text-v2", role="user")
+        page = self.browser("vector_preview", **scope)
+        self.assertEqual(page["origin"], "https://example.org")
+        project.save(self.config, dict(data, api_url="https://example.org/other"))
+        with self.assertRaises(ValueError):
+            self.browser("fill_vectors", **scope, revision=page["revision"],
+                         selected=[page["items"][0]["digest"]], send=True)

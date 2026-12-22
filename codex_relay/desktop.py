@@ -9,6 +9,7 @@ from . import handoff, storage
 
 # Allow upgrading only unmodified files from previously distributed packages.
 _PREVIOUS_SKILLS = {
+    "4df7ca7c5d9a5c81262b6ef4134a03cb6f59ff84ac8e2283a1bef7cc1f241e76",
     "f7b7dc02c8b20415e43d5c95efb0f5d4eef8d63b282f5d561ed25d9ff35176d1",
     "98b659f7cb67b7900b22f89e90dd4e3bb07b7bb8c9348dd5055c1c648fe7a808",
     "1ef1d61e4845a5fff25e4412d656db8ea62fb234cf8b1fb4cf40b7c58fa664aa",

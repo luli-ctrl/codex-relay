@@ -10,7 +10,7 @@ import sys
 import tempfile
 import threading
 
-from . import desktop, siliconflow, storage
+from . import desktop, storage
 
 EVENTS = ("UserPromptSubmit", "Stop", "PreCompact", "SessionEnd")
 SETTINGS = ".codex-relay/config.json"
@@ -221,7 +221,11 @@ def capture(project, event, connect, ingest):
         raise
     finally:
         if "status" in result:
-            result["embedding_key_present"] = siliconflow.key_present()
+            from . import embedding
+            try:
+                result["embedding_key_present"] = bool(embedding.resolve(project).api_key)
+            except (OSError, ValueError, RecursionError):
+                result["embedding_key_present"] = None
             save(project/".codex-relay/last-capture.json", result)
 
 

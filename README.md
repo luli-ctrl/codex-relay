@@ -6,7 +6,7 @@
 
 ## 新电脑快速安装
 
-[下载 1.0.0rc9 基础版 ZIP](downloads/1.0.0rc9/codex-relay-1.0.0rc9.zip?raw=1) · [中文安装与使用教程](downloads/1.0.0rc9/QUICKSTART-zh.md) · [SHA-256 校验值](downloads/1.0.0rc9/SHA256SUMS.txt)
+[下载 1.0.0rc10 基础版 ZIP](downloads/1.0.0rc10/codex-relay-1.0.0rc10.zip?raw=1) · [中文安装与使用教程](downloads/1.0.0rc10/QUICKSTART-zh.md) · [SHA-256 校验值](downloads/1.0.0rc10/SHA256SUMS.txt)
 
 先准备 Python 和 Codex，再按教程解压安装。需要语义搜索时请看[嵌入模型配置](#配置嵌入模型可选)。ZIP 包含安装脚本、Relay 和工程级 Skill。安装后请在目标工程审核四个 Hook。基础版不含加密迁移依赖。
 
@@ -168,7 +168,7 @@ relay auto-apply off
 - 自动写入只适用于开启之后、同一聊天的后台提案。开启前尚未审阅的消息和手动提案仍须复核。普通终端可用 `relay --task ID auto-apply off` 关闭。停用工程或接力后，新聊天需要重新授权。
 - 只放行很窄的中文单句格式。例如用户说“存储方案采用文件”，后来又说“存储方案改用数据库”，两次均按原句写入，第二次须复用原 key 且主体与类型一致。允许同批新增逐字引用的简短助手进展，仍标为待核实的对话报告。没有用户原话时不自动写入。
 - 问句、设想、指代不明的“可以”、批注、删除、跨类型更新、同一主题的冲突、遗漏用户输入、未引用的非简短助手回复和空提案都需要复核。一项存疑就保留整批。生成期间若有其他消息入库，也保留整批。手工应用前核对后续消息，必要时丢弃旧提案重新生成。
-- 自动写入在本地事务中复核当前提案、证据和权限，一起更新记忆与审阅进度。旧值不进入当前交接，历史对话仍可查。规则无法证明所有语义均正确，也无法检查尚未入库的更正。重要任务可保持手动复核。上述开关与硅基流动向量化各自独立。
+- 自动写入在本地事务中复核当前提案、证据和权限，一起更新记忆与审阅进度。旧值不进入当前交接，历史对话仍可查。规则无法证明所有语义均正确，也无法检查尚未入库的更正。重要任务可保持手动复核。上述开关与后台向量化各自独立。
 
 ## 手动快照交接和分题
 
@@ -331,77 +331,77 @@ relay --task imported snapshot
 
 ## 配置嵌入模型（可选）
 
-只使用采集、接力、记忆提案和关键词搜索时可以跳过。嵌入模型用于把文本转成向量，帮助找出用词不同但含义相近的原话。记忆提案仍由 Codex 生成。以下命令均在目标工程目录运行。
+只想采集聊天、接力或按关键词查找时，可以跳过这一步。向量检索使用独立的嵌入服务，记忆提案仍由 Codex 生成。
 
-### 保存工程默认模型
+打开目标工程里的 **`.codex-relay/embedding.json`**。安装时会生成这个文件。macOS 的 Finder 可按 Command + Shift + . 显示隐藏目录。用文本编辑器改好后保存为 UTF-8，在记忆库的「自动化」页面刷新即可。命令行、记忆库和后台采集使用同一份配置。
 
-在记忆库的「自动化 → 嵌入模型」选择模型，点击「保存默认模型」并确认。还没有聊天时也可以用命令行。
+### 最小配置
 
-```sh
-relay embedding status
-relay embedding set --model Qwen/Qwen3-Embedding-4B
-```
-
-安装或执行 `relay setup` 会在工程中创建 `.codex-relay/embedding.json`，保留已有设置。旧工程没有文件时默认使用 4B，执行上面的 set 命令即可生成。文件只支持以下两个字段。
+以下示例使用硅基流动。把 `api_key` 的空字符串替换为自己的密钥。其他兼容 OpenAI Embeddings 格式的服务，直接替换这四项即可，无需修改源码或设置环境变量。
 
 ```json
 {
-  "provider": "siliconflow",
-  "model": "Qwen/Qwen3-Embedding-4B"
+  "api_url": "https://api.siliconflow.cn/v1/embeddings",
+  "api_key": "",
+  "model": "Qwen/Qwen3-Embedding-4B",
+  "dimensions": 1024
 }
 ```
 
-也可选 `Qwen/Qwen3-Embedding-8B`、`Qwen/Qwen3-Embedding-0.6B`、`BAAI/bge-m3`。Relay 按 1024 维处理，固定请求硅基流动。保存设置不发请求，不会开启任何自动化。
+- `api_url` 填完整的 POST 地址，包含路径。Relay 不会追加 `/v1/embeddings`，也不会跟随重定向。远程服务请用 HTTPS，HTTP 会明文传输密钥和正文。
+- `api_key` 填密钥本身，Relay 自动添加 Bearer 前缀。无鉴权的本机服务可留空。仅对上面完全相同的默认地址，留空时兼容旧环境变量 `SILICONFLOW_API_KEY`。不会把这个变量转发给其他地址。
+- `model` 填服务商提供的模型或部署名称，允许自定义。
+- `dimensions` 必须与每个返回向量的实际长度相同，范围 1–65536。若服务需要在请求中指定维度，请另加 `"send_dimensions": true`。返回长度不符会报错，当前批次不会写入。
 
-- `relay embed`、`relay search --hybrid` 和新开启的 `relay auto-embed on` 使用工程默认值。命令中的 `--model` 优先。界面下方「自动向量化」的选择器用于当前预览或该次授权。
-- 索引按模型隔离，换模型后覆盖率可能从零开始。切回原模型即可复用旧向量。已开启自动向量化的聊天继续使用授权时的模型。想切换时，先关闭并核对范围，再重新开启。重新开启只处理之后的新增消息。
+密钥以明文保存在本地。只在可信工程里填写。请勿提交、分享或截图真实配置。ZIP 中的 `embedding.example.json` 只供参考，始终在工程内的 `embedding.json` 中填写。
 
-### 在本机提供 API 密钥
+### 本机接口与扩展参数
 
-在[硅基流动控制台](https://cloud.siliconflow.cn/account/ak)创建 API 密钥，参见[官方快速上手](https://docs.siliconflow.cn/docs/userguide/quickstart)。Relay 从环境变量 `SILICONFLOW_API_KEY` 读取。请在自己的终端里按提示粘贴，不要把真实值写进 JSON、聊天、Hook、命令参数或 Git。下列方法只对当前终端和继承它环境的进程生效。每次新开终端需重新设置。
+下面用一个假设的本机服务演示可选参数。请按实际服务文档替换。服务需接收包含 `model`、`input` 文本数组的 JSON，返回 `data` 数组，每项包含数字数组 `embedding`。支持按 `index` 排序，未提供索引时按返回顺序读取。
 
-macOS 默认 zsh，逐行执行。运行第一行后，粘贴密钥并回车，输入时不回显。
-
-```zsh
-read -rs 'SILICONFLOW_API_KEY?SiliconFlow API Key: '
-echo
-export SILICONFLOW_API_KEY
-relay embedding status
+```json
+{
+  "api_url": "http://127.0.0.1:8080/v1/embeddings",
+  "api_key": "",
+  "model": "my-embedding",
+  "dimensions": 768,
+  "send_dimensions": false,
+  "batch_size": 4,
+  "timeout_seconds": 30,
+  "query_prefix": "query: ",
+  "document_prefix": "passage: ",
+  "extra_body": {"truncate": true},
+  "extra_headers": {"X-Deployment": "local"}
+}
 ```
 
-Windows PowerShell，先运行第一行并按提示输入。
-
-```powershell
-$secret = Read-Host "SiliconFlow API Key" -AsSecureString
-$env:SILICONFLOW_API_KEY = [System.Net.NetworkCredential]::new("", $secret).Password
-Remove-Variable secret
-relay embedding status
-```
-
-`key_present: true` 只表示当前进程能读到非空值。需要联网验证时，运行下面这条命令。它只发送固定测试短语 `Codex Relay embedding check`，可能计费，不读取聊天、不写入索引。成功时显示 `verified: true`。
-
-```sh
-relay embedding test --send
-```
-
-### 确认哪个进程能用密钥
-
-| 想做什么 | 在哪里配置和验证 |
+| 参数 | 说明 |
 | --- | --- |
-| 补齐历史向量 | 保存其他标签页的编辑，关闭旧服务。在已设置密钥的终端启动 `relay ui`。在「自动化」查看密钥状态，点击「预览缺失片段」，逐条勾选并确认发送。单纯预览不联网。 |
-| 混合搜索 | 确认同一模型已有索引。在能读取密钥的工程终端使用 `relay --task TASK_ID search "检索词" --hybrid`，将 TASK_ID 替换为目标任务编号。查询文本可能外发。 |
-| 后台向量化 | 需让启动 Codex 的环境向采集 Hook 提供密钥。已打开的桌面应用不会因另一个终端设置变量而更新。可在已设置变量的终端启动 `codex`，完成一个回合后查看 `relay embedding status` 的 `last_hook_key_present`。这是本工程最近一次采集的记录，可能来自别的聊天，null 表示暂无记录。仅在确认目标聊天允许发送后，才在「自动化」里开启。 |
+| `send_dimensions` | 控制请求体是否包含 dimensions。默认仅对示例硅基流动地址的 Qwen 系列开启。固定维度的服务一般留为 false。 |
+| `batch_size` | 每批 1–64 段，默认 8。也决定手动预览的分页大小。 |
+| `timeout_seconds` | 网络超时时间，1–90 秒，默认 20 秒。 |
+| `query_prefix`、`document_prefix` | 分别加在查询和入库文本前。默认留空，仅旧版硅基流动 Qwen 查询沿用检索指令。显式空字符串可取消。 |
+| `extra_body` | 服务商的额外 JSON 请求字段。不得覆盖 model、input、dimensions 或 encoding_format。 |
+| `extra_headers` | 额外 HTTP 请求头，例如自定义部署标识。需要 api-key 请求头的服务可将 api_key 留空，在这里填 api-key。不可覆盖 Authorization、Host 等保留头。 |
 
-密钥状态只显示是否存在。记忆库进程能读取密钥不代表桌面 Hook 也能读取。若只需手动补齐，保持自动向量化关闭即可。结束后关闭使用该变量的进程，再执行 macOS 的 `unset SILICONFLOW_API_KEY` 或 PowerShell 的 `Remove-Item Env:SILICONFLOW_API_KEY` 清除当前终端的值。
+### 检查配置、验证接口
 
-## 硅基流动语义检索（可选）
+在工程目录运行 `relay embedding status`。它只做本地检查，显示接口来源、模型、维度、批量大小等，不输出密钥、URL 路径、查询参数或自定义请求头。`key_present` 只表示读到了 Bearer 密钥。
 
-普通 `relay search` 和生成快照均不调用硅基流动。采集 Hook 默认只在本地建索引，后台向量化需按聊天单独开启。查询前先检查当前任务和允许外发的内容。只给需要联网的进程提供环境变量 `SILICONFLOW_API_KEY`，不要把密钥放进仓库、聊天或命令行参数。
+确认接口可信后，可运行 `relay embedding test --send`。它会向配置的地址发送固定测试短语和已配置的文档前缀，可能计费，不发送聊天，不写入索引。返回 `verified: true` 表示响应和向量维度通过校验。
+
+之后在「自动化」里预览并勾选历史片段，确认后发送。自动向量化仍需按聊天另行开启。普通关键词搜索不调用嵌入接口。
+
+更换地址、模型、维度或影响入库的选项后，已有向量保留在原索引。仅轮换 api_key 不会重建索引。已授权的自动任务沿用授权时的模型。接口地址或其他入库配置变化时暂停发送。核对目标后关闭再重新开启。旧版本的硅基流动索引可直接复用。
+
+## 语义检索（可选）
+
+普通 `relay search` 和生成快照均不调用嵌入服务。采集 Hook 默认只在本地建索引。查询前先检查当前任务和允许外发的内容。
 
 ```sh
 # 只统计当前任务已入库的用户消息，无网络请求
 relay embed --role user --limit 64
-# 确认允许发送后，向硅基流动发送最多 64 个尚未缓存的片段
+# 确认允许发送后，向配置的嵌入服务发送最多 64 个尚未缓存的片段
 relay embed --role user --limit 64 --send
 # 有对应向量时仅发送查询文本和检索指令，在本机排序
 relay search '用户当初为什么要求放弃这个选项' --hybrid
@@ -410,10 +410,10 @@ relay search '测试 结果' --role auto
 ```
 
 - 不指定角色会处理当前任务中的用户和助手消息。用户批注可能包含被引用的助手文字。角色过滤不构成保密边界。外部服务可能计费。新入库文本及向量输入遮蔽部分常见密钥格式，无法自动识别所有敏感信息，不修改原始会话文件或清理旧数据库。
-- 默认使用 `Qwen/Qwen3-Embedding-4B`，1024 维。可在建库和检索时同时指定 `--model` 选择同系列 8B、0.6B 或 `BAAI/bge-m3`。不同模型的向量分开存放。已有 8B 索引可继续用 `--model Qwen/Qwen3-Embedding-8B` 检索。接口参数参见[硅基流动文档](https://api-docs.siliconflow.cn/docs/api/embeddings-post)。
-- 每段正文最多 800 字符，相邻段重叠 80 字符，批注额外附最多 200 字符引用。每批最多 8 段。成功的批次保存在任务 SQLite 中，相同内容只编码一次。重复运行直到 `remaining` 为 0。只覆盖已导入且能解析的文字。手动建库和检索均不会开启后台发送。
+- 显式传入 `--model` 只覆盖该命令使用的模型，接口地址和维度仍取自工程配置。不同模型的向量分开存放。
+- 每段正文最多 800 字符，相邻段重叠 80 字符，批注额外附最多 200 字符引用。每批默认最多 8 段。成功的批次保存在任务 SQLite 中，相同内容只编码一次。重复运行直到 `remaining` 为 0。只覆盖已导入且能解析的文字。手动建库和检索均不会开启后台发送。
 - 混合搜索用余弦相似度遍历本地向量，按原始消息或批注去重，用倒数排名融合合并关键词与向量结果。`via` 标明命中渠道。索引不完整时提示缺口。未建库、密钥缺失或 API 失败时提示原因并回退到本地关键词检索。检索相似性不代表用户已确认该观点。
-- 可用 `python3 -B bench_embeddings.py --send` 对比四个模型。加上 `--project-cases` 测试 16 道含相似干扰项的项目问题。该脚本仅发送内置合成样本，可能产生费用。指标只反映样本上的纯向量检索效果。核对决策时请查看多个候选、来源行号及 `relay show KEY` 中的当前结论，避免把旧提案当作现行要求。
+- 可用 `python3 -B bench_embeddings.py --send` 测试工程配置的模型。可用 `--project` 指定工程，或加 `--model` 指定多个使用相同维度的模型。加上 `--project-cases` 测试 16 道含相似干扰项的项目问题。该脚本仅发送内置合成样本，可能产生费用。指标只反映样本上的纯向量检索效果。核对决策时请查看多个候选、来源行号及 `relay show KEY` 中的当前结论，避免把旧提案当作现行要求。
 
 ### 按提问优先查找证据
 
@@ -423,13 +423,13 @@ relay search '测试 结果' --role auto
 
 ### 在记忆库补齐历史向量
 
-在「自动化」中选择角色和模型，查看本任务主线历史中已缓存的去重片段占比。查看覆盖率和「预览缺失片段」均在本机完成。每页最多 8 个片段，默认全部不选。逐条核对正文，勾选后确认才会把本页所选正文发给硅基流动，可能计费。启动 `relay ui` 的进程需能读取 `SILICONFLOW_API_KEY`。手动补齐不会开启自动向量化。
+在「自动化」中核对接口和模型，选择角色查看去重后的覆盖率。统计和预览都在本机完成。每页默认最多 8 个片段，默认全部不选。逐条核对正文，勾选后确认才会把本页所选正文发给配置的服务，可能计费。手动补齐不会开启自动向量化。
 
 交接后补充在纳入主线前不参与统计。预览会跳过命中常见敏感信息规则的整条消息，所以可选数量可能小于缺失数量。过滤无法识别所有隐私内容。涉及保密信息时请勿发送。
 
 ### 当前聊天的后台向量化
 
-默认关闭，与 `relay auto` 的记忆提案独立。只有明确允许把后续消息交给硅基流动处理时才开启。启动 Codex 的环境需能向 Hook 提供 `SILICONFLOW_API_KEY`。不要在 Hook 定义、配置文件或聊天中保存密钥。
+默认关闭，与记忆提案独立。请确认后续消息允许交给当前配置的嵌入服务处理。不要在 Hook 定义或聊天中保存密钥。
 
 ```sh
 relay auto-embed status
@@ -445,8 +445,8 @@ relay auto-embed off
 
 - 开启时要求会话记录完整且已入库，记录当前行号和任务历史片段的指纹。仅处理此后当前聊天新增的指定角色消息。后台跳过历史片段的完全相同副本和已缓存的向量。改写、摘录、放进新引用的旧内容仍可能被发送。手动 `embed --send` 单独授权，范围可包含历史记录。
 - 后台会整条跳过检测到的常见密钥、邮箱标记、网址、部分本机路径和长数字等，包括解码后的批注和引用。过滤会漏判和误判，无法识别所有个人、业务或公司信息。涉及保密内容时保持关闭。
-- 每次 Stop 最多启动一个后台批次，最多发送 8 个片段。积压和超长消息留到后续 Stop，持续无新回合时不会主动排空。`pending_messages` 统计尚未检查的消息（含不匹配的角色），`added` 统计新增向量，`skipped_messages` 统计过滤或解析失败的消息。
-- 失败或超过 120 秒暂停，错误仅记录类型。`MissingKey` 表示后台环境中没有密钥。关闭后已发出的请求可能完成。停用工程或接力到新聊天后须重新开启。变更范围需先关闭再开启，重新开启前积压的消息留在本地。普通终端可以用 `--task ID auto-embed status` 或 `--task ID auto-embed off`，开启和重试须在当前聊天操作。
+- 每次 Stop 最多启动一个后台批次，默认最多发送 8 个片段。积压和超长消息留到后续 Stop，持续无新回合时不会主动排空。`pending_messages` 统计尚未检查的消息（含不匹配的角色），`added` 统计新增向量，`skipped_messages` 统计过滤或解析失败的消息。
+- 失败或超过 120 秒暂停，错误仅记录类型。`MissingKey` 表示后台未读到所需密钥。关闭后已发出的请求可能完成。停用工程或接力到新聊天后须重新开启。变更范围需先关闭再开启，重新开启前积压的消息留在本地。普通终端可以用 `--task ID auto-embed status` 或 `--task ID auto-embed off`，开启和重试须在当前聊天操作。
 
 ## 验证与边界
 

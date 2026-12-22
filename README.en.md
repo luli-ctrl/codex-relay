@@ -6,7 +6,7 @@ Continue a long Codex conversation in a fresh chat within the same local project
 
 ## Quick install
 
-[Download the 1.0.0rc9 base ZIP](downloads/1.0.0rc9/codex-relay-1.0.0rc9.zip?raw=1) · [Setup guide in Chinese](downloads/1.0.0rc9/QUICKSTART-zh.md) · [SHA-256 checksum](downloads/1.0.0rc9/SHA256SUMS.txt)
+[Download the 1.0.0rc10 base ZIP](downloads/1.0.0rc10/codex-relay-1.0.0rc10.zip?raw=1) · [Setup guide in Chinese](downloads/1.0.0rc10/QUICKSTART-zh.md) · [SHA-256 checksum](downloads/1.0.0rc10/SHA256SUMS.txt)
 
 Install Python and Codex first. The ZIP includes the installer, Relay and the project skill. Review the four hooks in the target project after setup. Encrypted migration requires the optional portable extra.
 
@@ -26,7 +26,7 @@ The automation tab (自动化) controls project-wide draft generation and separa
 
 For example, `relay auto on --min-chars 20000 --every-turns 5 --on-change --before-compact` starts an independent Codex job at Stop when pending text reaches 20,000 characters, five user messages accumulate, or local rules flag a change in the next batch. Each user message counts once, even with several annotations. PreCompact can also start a job with pending input. It does not wait for completion. Running or reviewable drafts block duplicates. Running `relay auto on` alone restores the character threshold as the sole trigger.
 
-Check embedding coverage locally by model and role. Preview missing passages in groups of up to eight. All start unchecked. Only explicitly selected and confirmed passages on that page go to SiliconFlow. The UI process needs `SILICONFLOW_API_KEY`. Messages flagged by local privacy filters count toward missing coverage but are excluded from preview. Filters may miss sensitive data. Check each passage before sending. This one-time action leaves automatic uploads unchanged.
+Check embedding coverage locally by model and role. Preview missing passages in configurable batches. All start unchecked. Only explicitly selected and confirmed passages on that page go to the configured endpoint. Messages flagged by local privacy filters count toward missing coverage but are excluded from preview. Filters may miss sensitive data. Check each passage before sending. This one-time action leaves automatic uploads unchanged.
 
 The server listens only on 127.0.0.1. Keep the launch link private. Its temporary token is held in tab session storage and a private per-user temporary file for local reuse. Normal shutdown removes the file. Known credential patterns are masked, but screenshots may still contain private information.
 
@@ -45,17 +45,17 @@ Use `relay gaps` to check all conversations linked to the task. Run `relay gaps 
 
 If an upgrade leaves a previous server running, the new page shows both versions and blocks edits. Save work in other tabs, run `relay ui --stop`, then run `relay ui` again.
 
-## Optional SiliconFlow embeddings
+## Optional embeddings
 
-Run `relay embedding status` in the project. Use the automation tab or `relay embedding set --model Qwen/Qwen3-Embedding-4B` to set the default for indexing, hybrid queries and future automatic indexing grants. Project setup creates `.codex-relay/embedding.json` with only `provider` and `model`. Explicit model flags override this default. Switching models preserves each separate index and existing grants.
+Edit the project's `.codex-relay/embedding.json` using the [sample file](downloads/1.0.0rc10/embedding.example.json). Set the full OpenAI-compatible embeddings POST URL (`api_url`), Bearer token (`api_key`), `model` and expected `dimensions`. Use HTTPS for remote endpoints. Keep the plaintext file private. An empty key allows a local service without authentication. Only the exact original SiliconFlow endpoint can use the legacy environment variable as a fallback.
 
-Provide `SILICONFLOW_API_KEY` in the environment of the process that needs it. Restart the UI from that terminal for manual uploads. A separately launched Codex hook may have a different environment. Status reports local key presence and the last project hook observation separately. Only `relay embedding test --send` sends the fixed diagnostic phrase to verify the provider. It may incur a charge and does not include conversation data. Configuration alone enables no uploads.
+Optional fields include `send_dimensions`, `batch_size`, `timeout_seconds`, `query_prefix`, `document_prefix`, `extra_body` and `extra_headers`. Refresh the browser after editing. Different endpoints, models or dimensions use separate indexes. Confirm a new destination by disabling and re-enabling automatic uploads. Check locally with `relay embedding status`. To verify the response with a fixed test phrase, run `relay embedding test --send`. This may incur a charge.
 
 ## Privacy and migration
 
 The project directory `.codex-relay/` contains sensitive plaintext and is ignored by Git by default. Do not commit it or share generated opening prompts. Redaction is incomplete. Keep uploads disabled unless the data is allowed to leave the device.
 
-Project-wide draft generation (`relay auto`), narrow per-chat writes (`relay auto-apply`), per-chat uploads (`relay auto-embed`) and trace collection (`relay trace on`) default to off. Embedding commands use SILICONFLOW_API_KEY. `embed --send` sends selected text. Hybrid searches may send the query. No model is required for normal keyword search.
+Project-wide draft generation (`relay auto`), narrow per-chat writes (`relay auto-apply`), per-chat uploads (`relay auto-embed`) and trace collection (`relay trace on`) default to off. `embed --send` sends selected text. Hybrid searches may send the query. No model is required for normal keyword search.
 
 With the portable extra installed, use a private terminal to run `relay --task TASK backup task.relaypack`. Transfer the encrypted file separately from the passphrase. Restore in a different workspace with `relay restore task.relaypack --as imported`. Verify using `relay --task imported doctor` and `relay --task imported list`. Review pending messages, then use `relay --task imported snapshot` and explicitly resume that local full snapshot in a fresh chat. Restores are independent. Project bindings, permissions, drafts, Git state, tool traces, attachments and raw transcript files are excluded. The archive contains message text, active memory, supporting quotes and cached vectors. There is no password recovery.
 

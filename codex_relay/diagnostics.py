@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from . import drafts, handoff, siliconflow
+from . import drafts, handoff, embedding_client
 
 
 def setup(db):
@@ -25,7 +25,7 @@ def _clean(text):
     if not isinstance(text, str):
         text = json.dumps(text, ensure_ascii=False)
     text = re.sub(r"data:[^,\s]*;base64,[A-Za-z0-9+/=]+", "[inline data]", text)
-    return siliconflow.redact(text)[:8192]
+    return embedding_client.redact(text)[:8192]
 
 
 def events(p):
