@@ -4,7 +4,13 @@
 
 为同一 Codex 工程里的长对话接力和临时分题生成精简交接。支持工程内采集、全文检索、生成记忆提案与手动复核。需要 Python 3.9+ 和 SQLite FTS5。提取记忆会调用已登录的 Codex 模型。自动提取和自动写入默认关闭。仅开启后台提案时，记忆仍需人工复核后应用。
 
-## 安装与启用
+## 新电脑快速安装
+
+[下载 1.0.0rc8 基础版 ZIP](downloads/1.0.0rc8/codex-relay-1.0.0rc8.zip?raw=1) · [中文安装与使用教程](downloads/1.0.0rc8/QUICKSTART-zh.md) · [SHA-256 校验值](downloads/1.0.0rc8/SHA256SUMS.txt)
+
+先准备 Python 和 Codex，再按教程解压安装。ZIP 包含安装脚本、Relay 和工程级 Skill。安装后请在目标工程审核四个 Hook。基础版不含加密迁移依赖。
+
+## 从源码安装与启用
 
 在源码目录使用 `python3 install.py --project "/path/to/workspace" --portable` 安装或升级并初始化指定工程。省略 `--portable` 可只装标准库运行版本。默认安装在 `~/.local/share/codex-relay/venv`，启动器在 `~/.local/bin`，确保该目录位于 PATH。已有 CLI 可在目标工程执行 `relay setup`，一次完成 Hook 和 Skill 安装。只自动更新能识别的旧版原装 Skill，遇到自定义内容时保留原文件。Hook 信任需用户自行确认。
 

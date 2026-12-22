@@ -4,7 +4,13 @@ Continue a long Codex conversation in a fresh chat within the same local project
 
 [中文使用手册](README.md) · [Release notes](CHANGELOG.md)
 
-## Install
+## Quick install
+
+[Download the 1.0.0rc8 base ZIP](downloads/1.0.0rc8/codex-relay-1.0.0rc8.zip?raw=1) · [Setup guide in Chinese](downloads/1.0.0rc8/QUICKSTART-zh.md) · [SHA-256 checksum](downloads/1.0.0rc8/SHA256SUMS.txt)
+
+Install Python and Codex first. The ZIP includes the installer, Relay and the project skill. Review the four hooks in the target project after setup. Encrypted migration requires the optional portable extra.
+
+## Install from source
 
 Use Python 3.9 or later with SQLite FTS5. From a checkout, run `python install.py --project "/path/to/workspace" --portable`. This creates a private virtual environment under `~/.local/share/codex-relay`, installs a launcher under `~/.local/bin` and sets up only the named project. Add the launcher directory to PATH as needed. Repeat for upgrades. Omit `--portable` for the standard-library-only runtime.
 
