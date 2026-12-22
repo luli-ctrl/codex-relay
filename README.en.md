@@ -6,7 +6,7 @@ Continue a long Codex conversation in a fresh chat within the same local project
 
 ## Quick install
 
-[Download the 1.0.0rc8 base ZIP](downloads/1.0.0rc8/codex-relay-1.0.0rc8.zip?raw=1) · [Setup guide in Chinese](downloads/1.0.0rc8/QUICKSTART-zh.md) · [SHA-256 checksum](downloads/1.0.0rc8/SHA256SUMS.txt)
+[Download the 1.0.0rc9 base ZIP](downloads/1.0.0rc9/codex-relay-1.0.0rc9.zip?raw=1) · [Setup guide in Chinese](downloads/1.0.0rc9/QUICKSTART-zh.md) · [SHA-256 checksum](downloads/1.0.0rc9/SHA256SUMS.txt)
 
 Install Python and Codex first. The ZIP includes the installer, Relay and the project skill. Review the four hooks in the target project after setup. Encrypted migration requires the optional portable extra.
 
@@ -44,6 +44,12 @@ Use `relay gaps` to check all conversations linked to the task. Run `relay gaps 
 - Run `relay checkpoint --repo /path/to/repo` to record Git state. `relay doctor` checks the index, citations, capture and Git drift. It does not establish that every decision still matches the code. `relay trace index` indexes supported tool text and attachment references locally. `relay trace search TEXT` searches them. `relay trace clear` removes the current session's trace rows.
 
 If an upgrade leaves a previous server running, the new page shows both versions and blocks edits. Save work in other tabs, run `relay ui --stop`, then run `relay ui` again.
+
+## Optional SiliconFlow embeddings
+
+Run `relay embedding status` in the project. Use the automation tab or `relay embedding set --model Qwen/Qwen3-Embedding-4B` to set the default for indexing, hybrid queries and future automatic indexing grants. Project setup creates `.codex-relay/embedding.json` with only `provider` and `model`. Explicit model flags override this default. Switching models preserves each separate index and existing grants.
+
+Provide `SILICONFLOW_API_KEY` in the environment of the process that needs it. Restart the UI from that terminal for manual uploads. A separately launched Codex hook may have a different environment. Status reports local key presence and the last project hook observation separately. Only `relay embedding test --send` sends the fixed diagnostic phrase to verify the provider. It may incur a charge and does not include conversation data. Configuration alone enables no uploads.
 
 ## Privacy and migration
 

@@ -6,9 +6,9 @@
 
 ## 新电脑快速安装
 
-[下载 1.0.0rc8 基础版 ZIP](downloads/1.0.0rc8/codex-relay-1.0.0rc8.zip?raw=1) · [中文安装与使用教程](downloads/1.0.0rc8/QUICKSTART-zh.md) · [SHA-256 校验值](downloads/1.0.0rc8/SHA256SUMS.txt)
+[下载 1.0.0rc9 基础版 ZIP](downloads/1.0.0rc9/codex-relay-1.0.0rc9.zip?raw=1) · [中文安装与使用教程](downloads/1.0.0rc9/QUICKSTART-zh.md) · [SHA-256 校验值](downloads/1.0.0rc9/SHA256SUMS.txt)
 
-先准备 Python 和 Codex，再按教程解压安装。ZIP 包含安装脚本、Relay 和工程级 Skill。安装后请在目标工程审核四个 Hook。基础版不含加密迁移依赖。
+先准备 Python 和 Codex，再按教程解压安装。需要语义搜索时请看[嵌入模型配置](#配置嵌入模型可选)。ZIP 包含安装脚本、Relay 和工程级 Skill。安装后请在目标工程审核四个 Hook。基础版不含加密迁移依赖。
 
 ## 从源码安装与启用
 
@@ -328,6 +328,71 @@ relay --task imported snapshot
 单任务包使用 scrypt 和 AES-GCM。包与口令请分开传递。包包含入库消息、当前记忆、引用证据、审阅位置和缓存向量。还原时重建全文索引，使用独立任务身份。不会恢复会话绑定、自动开关、凭据配置、工作草稿、工具索引、Git 检查点、旁支关系、附件文件或原始 JSONL。历史消息本身仍可能有敏感文本。只从可信来源恢复。包内数据上限 256 MiB，需有足够内存和支持硬链接的本地文件系统。不会覆盖已有任务或备份。口令遗失无法恢复。
 
 如果有待审核记录，先完成审核再生成快照。目标设备上从新聊天明确要求 `relay resume` 该快照的绝对路径即可接管。两台设备不会自动同步后续修改，避免同时编辑同一任务。
+
+## 配置嵌入模型（可选）
+
+只使用采集、接力、记忆提案和关键词搜索时可以跳过。嵌入模型用于把文本转成向量，帮助找出用词不同但含义相近的原话。记忆提案仍由 Codex 生成。以下命令均在目标工程目录运行。
+
+### 保存工程默认模型
+
+在记忆库的「自动化 → 嵌入模型」选择模型，点击「保存默认模型」并确认。还没有聊天时也可以用命令行。
+
+```sh
+relay embedding status
+relay embedding set --model Qwen/Qwen3-Embedding-4B
+```
+
+安装或执行 `relay setup` 会在工程中创建 `.codex-relay/embedding.json`，保留已有设置。旧工程没有文件时默认使用 4B，执行上面的 set 命令即可生成。文件只支持以下两个字段。
+
+```json
+{
+  "provider": "siliconflow",
+  "model": "Qwen/Qwen3-Embedding-4B"
+}
+```
+
+也可选 `Qwen/Qwen3-Embedding-8B`、`Qwen/Qwen3-Embedding-0.6B`、`BAAI/bge-m3`。Relay 按 1024 维处理，固定请求硅基流动。保存设置不发请求，不会开启任何自动化。
+
+- `relay embed`、`relay search --hybrid` 和新开启的 `relay auto-embed on` 使用工程默认值。命令中的 `--model` 优先。界面下方「自动向量化」的选择器用于当前预览或该次授权。
+- 索引按模型隔离，换模型后覆盖率可能从零开始。切回原模型即可复用旧向量。已开启自动向量化的聊天继续使用授权时的模型。想切换时，先关闭并核对范围，再重新开启。重新开启只处理之后的新增消息。
+
+### 在本机提供 API 密钥
+
+在[硅基流动控制台](https://cloud.siliconflow.cn/account/ak)创建 API 密钥，参见[官方快速上手](https://docs.siliconflow.cn/docs/userguide/quickstart)。Relay 从环境变量 `SILICONFLOW_API_KEY` 读取。请在自己的终端里按提示粘贴，不要把真实值写进 JSON、聊天、Hook、命令参数或 Git。下列方法只对当前终端和继承它环境的进程生效。每次新开终端需重新设置。
+
+macOS 默认 zsh，逐行执行。运行第一行后，粘贴密钥并回车，输入时不回显。
+
+```zsh
+read -rs 'SILICONFLOW_API_KEY?SiliconFlow API Key: '
+echo
+export SILICONFLOW_API_KEY
+relay embedding status
+```
+
+Windows PowerShell，先运行第一行并按提示输入。
+
+```powershell
+$secret = Read-Host "SiliconFlow API Key" -AsSecureString
+$env:SILICONFLOW_API_KEY = [System.Net.NetworkCredential]::new("", $secret).Password
+Remove-Variable secret
+relay embedding status
+```
+
+`key_present: true` 只表示当前进程能读到非空值。需要联网验证时，运行下面这条命令。它只发送固定测试短语 `Codex Relay embedding check`，可能计费，不读取聊天、不写入索引。成功时显示 `verified: true`。
+
+```sh
+relay embedding test --send
+```
+
+### 确认哪个进程能用密钥
+
+| 想做什么 | 在哪里配置和验证 |
+| --- | --- |
+| 补齐历史向量 | 保存其他标签页的编辑，关闭旧服务。在已设置密钥的终端启动 `relay ui`。在「自动化」查看密钥状态，点击「预览缺失片段」，逐条勾选并确认发送。单纯预览不联网。 |
+| 混合搜索 | 确认同一模型已有索引。在能读取密钥的工程终端使用 `relay --task TASK_ID search "检索词" --hybrid`，将 TASK_ID 替换为目标任务编号。查询文本可能外发。 |
+| 后台向量化 | 需让启动 Codex 的环境向采集 Hook 提供密钥。已打开的桌面应用不会因另一个终端设置变量而更新。可在已设置变量的终端启动 `codex`，完成一个回合后查看 `relay embedding status` 的 `last_hook_key_present`。这是本工程最近一次采集的记录，可能来自别的聊天，null 表示暂无记录。仅在确认目标聊天允许发送后，才在「自动化」里开启。 |
+
+密钥状态只显示是否存在。记忆库进程能读取密钥不代表桌面 Hook 也能读取。若只需手动补齐，保持自动向量化关闭即可。结束后关闭使用该变量的进程，再执行 macOS 的 `unset SILICONFLOW_API_KEY` 或 PowerShell 的 `Remove-Item Env:SILICONFLOW_API_KEY` 清除当前终端的值。
 
 ## 硅基流动语义检索（可选）
 

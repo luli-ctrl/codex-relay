@@ -14,7 +14,7 @@ import threading
 import time
 import webbrowser
 
-from . import (__version__, autoembed, cli, desktop, drafts, handoff, project,
+from . import (__version__, autoembed, cli, desktop, drafts, embedding, handoff, project,
                semantic, siliconflow, storage)
 
 ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
@@ -207,12 +207,17 @@ def settings(db, root, task):
     apply = drafts.apply_policy(db, root, task) if ready else dict(enabled=False)
     embed = autoembed.status(db, root, task) if ready else dict(enabled=False, state="off")
     stats = drafts.stats(db) if ready else {}
-    version = fingerprint([task, owner, cfg, apply, embed, stats, db.execute(
+    try:
+        model = embedding.default_model(root)
+    except (OSError, ValueError):
+        model = None  # Keep unrelated controls and the option to turn off uploads available.
+    version = fingerprint([task, owner, cfg, apply, embed, stats, model, db.execute(
         "SELECT task FROM review_state").fetchone()])
     return dict(owner=owner, initialized=bool(cfg), capture=bool(cfg.get("enabled")),
                 ready=ready, extract=extract, apply=apply, embed=embed, revision=version,
                 turns=stats.get("pending_turns", 0), chars=stats.get("pending_chars", 0),
-                models=list(siliconflow.MODELS), default_model=siliconflow.DEFAULT_MODEL)
+                models=list(siliconflow.MODELS), default_model=model,
+                key_present=siliconflow.key_present(), last_hook_key_present=embedding.last_hook_key(root))
 
 
 def vector_scope(params):
@@ -291,6 +296,9 @@ def configure(db, root, task, params):
         if (params["revision"] != current["revision"] or params["owner"] != owner
                 or params.get("confirm") is not True):
             raise ValueError("Refresh and confirm the current settings")
+        if params["feature"] == "default_model":
+            embedding.set_model(root, params["model"])
+            return dict(ok=True)
         name, enabled = params["feature"], params["enabled"]
         if type(enabled) is not bool or name not in ("extract", "apply", "embed"):
             raise ValueError("Unknown automation setting")

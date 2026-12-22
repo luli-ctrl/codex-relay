@@ -17,6 +17,10 @@ _TOKEN = re.compile(r"(?i)(?<![a-z0-9])(?:pk-|sk-|gh[pousr]_|github_pat_)[a-z0-9
                     r"|\bBearer[ \t]+[a-z0-9._~+/-]{12,}=*")
 
 
+def key_present():
+    return bool(os.environ.get("SILICONFLOW_API_KEY", "").strip())
+
+
 def redact(text):
     return _TOKEN.sub("[REDACTED]", text)
 

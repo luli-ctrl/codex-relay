@@ -1,5 +1,10 @@
 # Codex Relay release notes
 
+## 1.0.0rc9
+
+- Save a project embedding model through the browser or CLI. Keep credentials out of project files and preserve active chat grants.
+- Show current and last hook credential presence separately. Offer an explicit fixed-text provider test and include setup instructions in the installation ZIP.
+
 ## 1.0.0rc8
 
 - Detect a newer browser page served by an earlier Relay process after an upgrade. Show both versions and restart instructions before loading task controls.

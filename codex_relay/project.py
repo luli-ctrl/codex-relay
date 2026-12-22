@@ -10,7 +10,7 @@ import sys
 import tempfile
 import threading
 
-from . import desktop, storage
+from . import desktop, siliconflow, storage
 
 EVENTS = ("UserPromptSubmit", "Stop", "PreCompact", "SessionEnd")
 SETTINGS = ".codex-relay/config.json"
@@ -135,6 +135,9 @@ def configure(project, action):
         desktop.revoke_transfers(project)
     if json.dumps(doc) != before:
         save(hook_file, doc)
+    if action == "init":
+        from . import embedding
+        embedding.initialize(project)
     if enabled and cfg != new:
         save(root/"config.json", new)
     return configure(project, "status")
@@ -218,6 +221,7 @@ def capture(project, event, connect, ingest):
         raise
     finally:
         if "status" in result:
+            result["embedding_key_present"] = siliconflow.key_present()
             save(project/".codex-relay/last-capture.json", result)
 
 

@@ -1,6 +1,6 @@
 'use strict';
 // An already-running Python process can serve newer files after an in-place upgrade.
-const uiVersion='1.0.0rc8';
+const uiVersion='1.0.0rc9';
 const $ = s => document.querySelector(s);
 const paths = {
   folder:'M3 6a2 2 0 012-2h5l2 3h7a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2z',
@@ -240,7 +240,7 @@ async function settingsPage() {
       return card;
     };
     const commit=(feature,enabled,params,title,body)=>{
-      ask(title,body,enabled?'确认开启或保存':'确认关闭',async()=>{
+      ask(title,body,feature==='default_model'?'保存默认模型':enabled?'确认开启或保存':'确认关闭',async()=>{
         const controls=[...page.querySelectorAll('button,select,input')];
         const states=controls.map(c=>c.disabled);
         controls.forEach(c=>c.disabled=true);
@@ -289,8 +289,27 @@ async function settingsPage() {
     write.disabled=!apply.enabled&&(disabled||!extract.enabled);
     writeCard.append(box('actions',!extract.enabled?small('请先开启工程自动提取'):null,write));
 
+    const prefs=box('panel',box('line wrap',el('h2','','嵌入模型'),small('整个工程 · 硅基流动 · 1024 维')));
+    page.append(prefs);
+    if (s.default_model) {
+      const choose=select('工程默认嵌入模型',s.models.map(x=>[x,x]),s.default_model,()=>{
+        saveModel.disabled=!s.initialized||choose.value===s.default_model;
+      });
+      const saveModel=btn('outline',()=>commit('default_model',true,{model:choose.value},
+        '保存工程默认嵌入模型？',choose.value+' 将用于建索引、混合搜索和以后开启的自动向量化。已有向量和已开启的聊天设置保持不变。保存不会发送数据。'),'保存默认模型');
+      saveModel.disabled=true;
+      prefs.append(el('p','intro','不同模型的索引分开保存。更换默认模型不会转换已有向量，也不会开启上传。'),
+        box('row wrap',choose,saveModel));
+    } else {
+      prefs.append(box('notice bad','无法读取 .codex-relay/embedding.json，请在工程目录运行 relay embedding status 检查。'));
+    }
+    prefs.append(el('p','intro',s.key_present?'记忆库进程已检测到密钥，尚未验证。':
+      '记忆库进程未检测到密钥。可离线预览，发送前请在已设置 SILICONFLOW_API_KEY 的终端重启 relay ui。'),
+      small('本工程最近一次采集 Hook · '+(s.last_hook_key_present==null?'暂无密钥状态':
+        s.last_hook_key_present?'检测到密钥，尚未验证':'未检测到密钥')+'。此记录可能来自其他聊天。'));
     const embedCard=section('自动向量化','主线聊天 · '+ownerName,embed.enabled,
       '将开启后指定角色的新增文本片段发送给硅基流动。历史缺口不会自动补齐。只读查看覆盖率不发送内容。');
+    if (!s.default_model && !embed.enabled) return;
     const rolesList=[['user','仅用户消息'],['assistant','仅助手消息'],['all','用户和助手']];
     const role=select('向量化范围',rolesList,embed.role||'user',updateMeter);
     const model=select('向量模型',s.models.map(x=>[x,x]),embed.model||s.default_model,updateMeter);

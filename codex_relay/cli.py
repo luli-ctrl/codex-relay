@@ -7,7 +7,7 @@ import json
 import os
 import subprocess
 import sys
-from . import (__version__, autoembed, branches, desktop, diagnostics, drafts, handoff,
+from . import (__version__, autoembed, branches, desktop, diagnostics, drafts, embedding, handoff,
                portable, project, semantic, siliconflow, storage, transfer)
 import sqlite3
 import unicodedata
@@ -396,6 +396,10 @@ def main():
     draft.add_argument("ticket", nargs="?")
     sub.add_parser("_worker").add_argument("ticket")
     sub.add_parser("_embed_worker").add_argument("ticket")
+    prefs = sub.add_parser("embedding", help="Configure the project embedding model without uploading history")
+    prefs.add_argument("mode", choices=("status", "set", "test"), nargs="?", default="status")
+    prefs.add_argument("--model", choices=siliconflow.MODELS, help="Project default for set")
+    prefs.add_argument("--send", action="store_true", help="Send only a fixed test phrase to SiliconFlow")
     index = sub.add_parser("auto-embed", help="Manage background SiliconFlow indexing for this chat")
     index.add_argument("mode", choices=("status", "on", "off", "retry"), nargs="?", default="status")
     index.add_argument("--send", action="store_true", help="Allow sending future messages on Stop")
@@ -456,8 +460,7 @@ def main():
     embed.add_argument("--limit", type=int, default=64, help="Maximum new passages (default 64)")
     embed.add_argument("--role", choices=("user", "assistant"))
     for command_parser in (embed, find):
-        command_parser.add_argument("--model", choices=siliconflow.MODELS,
-                                    default=siliconflow.DEFAULT_MODEL)
+        command_parser.add_argument("--model", choices=siliconflow.MODELS, help="Override project default")
     sub.add_parser("review", help="Send next batch to Codex CLI").add_argument("output", type=Path, nargs="?")
     sub.add_parser("apply").add_argument("plan", type=Path, nargs="?")
     sub.add_parser("list")
@@ -486,6 +489,24 @@ def main():
     try:
         root = (args.project or (Path.cwd() if args.command in ("init", "setup")
                                  else project.locate(Path.cwd()))).resolve(strict=True)
+        if args.command == "embedding":
+            if args.task or args.database:
+                parser.error("Use only --project for embedding settings")
+            if (args.mode == "set") != bool(args.model):
+                parser.error("Use --model only with embedding set --model MODEL")
+            if (args.mode == "test") != args.send:
+                parser.error("Use embedding test --send to send a fixed test phrase to SiliconFlow")
+            if args.mode == "set":
+                embedding.set_model(root, args.model)
+            result = embedding.status(root)
+            if args.mode == "test":
+                try:
+                    siliconflow.encode([embedding.PROBE], result["model"])
+                except siliconflow.EmbeddingError as error:
+                    parser.error(str(error))
+                result["verified"] = True
+            print(json.dumps(result, indent=2))
+            return
         if args.command == "ui":
             from . import ui
             if args.database or not 0 <= args.port <= 65535:
@@ -682,7 +703,7 @@ def main():
             session = storage.choose_task() if args.task is None else None
             if args.mode == "on":
                 autoembed.enable(db, root, session, args.role,
-                                 args.model or siliconflow.DEFAULT_MODEL, coverage)
+                                 args.model or embedding.default_model(root), coverage)
             elif args.mode == "off":
                 autoembed.disable(db)
             elif args.mode == "retry":
@@ -708,10 +729,12 @@ def main():
         elif args.command == "ingest":
             print(ingest(db, args.file, thread, root=root if thread else None, binding=binding))
         elif args.command == "embed":
-            report = semantic.build(db, args.model, send=args.send, limit=args.limit, role=args.role)
+            report = semantic.build(db, args.model or embedding.default_model(root),
+                                    send=args.send, limit=args.limit, role=args.role)
             print(json.dumps(report, indent=2))
         elif args.command == "search":
-            hits, warning = lookup(db, args.query, args.role, hybrid=args.hybrid, model=args.model)
+            model = args.model or (embedding.default_model(root) if args.hybrid else siliconflow.DEFAULT_MODEL)
+            hits, warning = lookup(db, args.query, args.role, hybrid=args.hybrid, model=model)
             if warning:
                 print(warning, file=sys.stderr)
             for hit in hits:
